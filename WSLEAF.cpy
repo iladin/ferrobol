@@ -1,0 +1,1 @@
+01 LEAF PIC 9(1) VALUE 7.

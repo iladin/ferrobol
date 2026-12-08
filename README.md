@@ -71,6 +71,10 @@ stored as exact i64 fixed-point scaled by 100.
 - `UNSTRING src DELIMITED BY "," INTO w1 w2 w3 ... TALLYING cnt`
 - `INSPECT v TALLYING n FOR ALL "x"` and
   `INSPECT v REPLACING ALL "x" BY "y"`
+- `COPY bookname.` — textual inclusion of a `.cpy` copybook (searched in
+  the including file's directory, then its `copybooks/` subdir); COPYs
+  may nest inside copybooks (max depth 16); keyword is case-insensitive;
+  `REPLACING` is not supported
 - File I/O: `OPEN INPUT f`, `OPEN OUTPUT f`, `WRITE rec`,
   `READ f INTO rec AT END ...`, `CLOSE f`, with `FD f STATUS IS area`
   two-character FILE STATUS (`00` ok, `10` end-of-file, `35` file not
