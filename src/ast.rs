@@ -168,6 +168,7 @@ pub struct DataItem {
     pub value: Option<Item>,
     pub cond88: Option<Cond88Spec>, // set when level == 88
     pub occurs: i32, // OCCURS n TIMES (1 = plain item)
+    pub odo: Option<String>, // DEPENDING ON var name (None = fixed-length table)
 }
 
 #[derive(Debug)]

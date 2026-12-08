@@ -1642,14 +1642,19 @@ impl Nat {
                             }
                             cx.br(next);
                         }
-                        Ins::LoadVarS(base, count) => {
+                        Ins::LoadVarS(base, count, dep) => {
                             let (sv, _) = cx.pop();
                             // subscript is 1-based, arrives scaled ×100
                             let sub = cx.sdiv(sv, cx.c(100));
                             // bounds check: 1..=count
                             let lo = cx.icmp(IntCC::SignedLessThan, sub, cx.c(1));
-                            let hi =
-                                cx.icmp(IntCC::SignedGreaterThan, sub, cx.c(*count as i64));
+                            let bound = if *dep == usize::MAX {
+                                   cx.c(*count as i64)
+                               } else {
+                                   let dv = cx.ld(cx.sym("vars"), vars[*dep].off as i32);
+                                   cx.sdiv(dv, cx.c(100))
+                               };
+                               let hi = cx.icmp(IntCC::SignedGreaterThan, sub, bound);
                             let bad = cx.bor(lo, hi);
                             let okb = cx.blk();
                             let errb = cx.blk();
@@ -1673,14 +1678,19 @@ impl Nat {
                             }
                             cx.br(next);
                         }
-                        Ins::StoreVarS(base, count) => {
+                        Ins::StoreVarS(base, count, dep) => {
                             // stack order: [value, index] — index pushed last, so pop it first
                             let (sv, _) = cx.pop();
                             let (val, sty) = cx.pop();
                             let sub = cx.sdiv(sv, cx.c(100));
                             let lo = cx.icmp(IntCC::SignedLessThan, sub, cx.c(1));
-                            let hi =
-                                cx.icmp(IntCC::SignedGreaterThan, sub, cx.c(*count as i64));
+                            let bound = if *dep == usize::MAX {
+                                   cx.c(*count as i64)
+                               } else {
+                                   let dv = cx.ld(cx.sym("vars"), vars[*dep].off as i32);
+                                   cx.sdiv(dv, cx.c(100))
+                               };
+                               let hi = cx.icmp(IntCC::SignedGreaterThan, sub, bound);
                             let bad = cx.bor(lo, hi);
                             let okb = cx.blk();
                             let errb = cx.blk();
@@ -1928,11 +1938,17 @@ impl Nat {
                             }
                             cx.br(next);
                         }
-                        Ins::DisplayVarS(base, count) => {
+                        Ins::DisplayVarS(base, count, dep) => {
                             let (sv, _) = cx.pop();
                             let sub = cx.sdiv(sv, cx.c(100));
                             let lo = cx.icmp(IntCC::SignedLessThan, sub, cx.c(1));
-                            let hi = cx.icmp(IntCC::SignedGreaterThan, sub, cx.c(*count as i64));
+                            let bound = if *dep == usize::MAX {
+                                   cx.c(*count as i64)
+                               } else {
+                                   let dv = cx.ld(cx.sym("vars"), vars[*dep].off as i32);
+                                   cx.sdiv(dv, cx.c(100))
+                               };
+                               let hi = cx.icmp(IntCC::SignedGreaterThan, sub, bound);
                             let bad = cx.bor(lo, hi);
                             let okb = cx.blk();
                             let errb = cx.blk();

@@ -181,6 +181,7 @@ impl Parser {
             let (rec_name, rec_len) = self.parse_record_block()?;
             data.push(DataItem {
                     occurs: 1,
+                    odo: None,
                 name: rec_name.clone(),
                 level: 1,
                 alnum: true, // records are flat byte buffers
@@ -466,6 +467,7 @@ impl Parser {
                     value: None,
                     cond88: Some(spec),
                     occurs: 1,
+                    odo: None,
                 });
                 continue;
             }
@@ -475,6 +477,7 @@ impl Parser {
             let mut dec_digits = 0;
             let mut have_pic = false;
             let mut occurs = 1;
+            let mut odo: Option<String> = None;
 
             if self.at_word("PIC") || self.at_word("PICTURE") {
                 self.eat();
@@ -598,7 +601,22 @@ impl Parser {
                     Tok::Num(n) if n >= 1 => n as i32,
                     t => return Err(self.perr(format!("bad OCCURS count, found {:?}", t))),
                 };
+                if self.at_word("TO") {
+                    self.eat();
+                    occurs = match self.eat() {
+                        Tok::Num(n) if n >= 1 => n as i32,
+                        t => return Err(self.perr(format!("bad OCCURS max, found {:?}", t))),
+                    };
+                }
                 self.eat_word("TIMES")?;
+                if self.at_word("DEPENDING") {
+                    self.eat();
+                    self.eat_word("ON")?;
+                    odo = match self.eat() {
+                        Tok::Word(w) => Some(w),
+                        t => return Err(self.perr(format!("bad DEPENDING ON name, found {:?}", t))),
+                    };
+                }
             }
 
             // defaults when PIC omitted
@@ -609,7 +627,7 @@ impl Parser {
                 }
             }
             let len = if alnum { int_digits } else { int_digits + dec_digits };
-            items.push(DataItem { name, level, alnum, int_digits, dec_digits, len, value, cond88: None, occurs });
+            items.push(DataItem { name, level, alnum, int_digits, dec_digits, len, value, cond88: None, occurs, odo });
             self.eat_dot();
         }
         Ok(items)

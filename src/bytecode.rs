@@ -10,8 +10,8 @@ pub enum Ins {
     PushStr(usize),    // string constant pool index
     LoadVar(usize),
     StoreVar(usize),
-    LoadVarS(usize, usize),  // (base var id, count): subscripted load, 1-based
-    StoreVarS(usize, usize), // (base var id, count): subscripted store
+    LoadVarS(usize, usize, usize),  // (base var id, count): subscripted load, 1-based
+    StoreVarS(usize, usize, usize), // (base var id, count): subscripted store
     Add,
     Sub,
     Mul,
@@ -32,7 +32,7 @@ pub enum Ins {
     Call(usize),       // paragraph call
     Ret,               // return if called, else fall through
     DisplayVar(usize),
-    DisplayVarS(usize, usize), // (base var id, count): subscripted display; index on stack
+    DisplayVarS(usize, usize, usize), // (base var id, count): subscripted display; index on stack
     DisplayStr(usize),
     DisplayNum(i64),
     Newline,
@@ -121,7 +121,7 @@ enum Target { Label(usize), Para(String) }
 struct CG {
     pub strs: Vec<String>,
     var_index: HashMap<String, usize>,
-    groups: HashMap<String, (usize, usize)>, // OCCURS name -> (base var id, count)
+    groups: HashMap<String, (usize, usize, usize)>, // OCCURS name -> (base var id, count)
     cond_index: HashMap<String, usize>,
     cond88_defs: Vec<Cond88Def>,
     var_decls: Vec<VarDecl>,
@@ -197,12 +197,12 @@ impl CG {
                 self.emit(Ins::LoadVar(id));
             }
             Item::Sub(name, index) => {
-                let (base, count) = *self
+                let (base, count, dep) = *self
                     .groups
                     .get(name.as_str())
                     .ok_or_else(|| format!("'{}' is not an OCCURS table", name))?;
                 self.gen_expr(index)?;
-                self.emit(Ins::LoadVarS(base, count));
+                self.emit(Ins::LoadVarS(base, count, dep));
             }
         }
         Ok(())
@@ -215,12 +215,12 @@ impl CG {
                 self.emit(Ins::PushNum(*n));
             }
             Expr::Subscript { name, index } => {
-                let (base, count) = *self
+                let (base, count, dep) = *self
                     .groups
                     .get(name.as_str())
                     .ok_or_else(|| format!("'{}' is not an OCCURS table", name))?;
                 self.gen_expr(index)?;
-                self.emit(Ins::LoadVarS(base, count));
+                self.emit(Ins::LoadVarS(base, count, dep));
             }
             Expr::Var(v) => {
                 let id = self.var_id(v)?;
@@ -414,12 +414,12 @@ impl CG {
                             self.emit(Ins::DisplayVar(id));
                         }
                         Item::Sub(name, index) => {
-                            let (base, count) = *self
+                            let (base, count, dep) = *self
                                 .groups
                                 .get(name.as_str())
                                 .ok_or_else(|| format!("'{}' is not an OCCURS table", name))?;
                             self.gen_expr(index)?;
-                            self.emit(Ins::DisplayVarS(base, count));
+                            self.emit(Ins::DisplayVarS(base, count, dep));
                         }
                     }
                 }
@@ -430,12 +430,12 @@ impl CG {
                 self.push_item(src)?;
                 match sub {
                     Some(idx) => {
-                        let (base, count) = *self
+                        let (base, count, dep) = *self
                             .groups
                             .get(dst.as_str())
                             .ok_or_else(|| format!("'{}' is not an OCCURS table", dst))?;
                         self.gen_expr(idx)?;
-                        self.emit(Ins::StoreVarS(base, count));
+                        self.emit(Ins::StoreVarS(base, count, dep));
                     }
                     None => {
                         let d = self.var_id(dst)?;
@@ -468,12 +468,12 @@ impl CG {
                 self.gen_expr(expr)?;
                 match sub {
                     Some(idx) => {
-                        let (base, count) = *self
+                        let (base, count, dep) = *self
                             .groups
                             .get(var.as_str())
                             .ok_or_else(|| format!("'{}' is not an OCCURS table", var))?;
                         self.gen_expr(idx)?;
-                        self.emit(Ins::StoreVarS(base, count));
+                        self.emit(Ins::StoreVarS(base, count, dep));
                     }
                     None => {
                         let d = self.var_id(var)?;
@@ -873,14 +873,20 @@ fn fold_constants(ins: &mut Vec<Ins>) {
 pub fn compile(prog: &Program) -> Result<Compiled, String> {
     let mut var_decls: Vec<VarDecl> = Vec::new();
     let mut var_index: HashMap<String, usize> = HashMap::new();
-    let mut groups: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut groups: HashMap<String, (usize, usize, usize)> = HashMap::new();
     for d in &prog.data {
         if d.cond88.is_some() {
             continue; // 88-level condition names are not variables
         }
+        let dep = match &d.odo {
+            Some(n) => *var_index
+                .get(n.as_str())
+                .ok_or_else(|| format!("DEPENDING ON '{}' is not a defined variable", n))?,
+            None => usize::MAX,
+        };
         let n = if d.occurs > 1 { d.occurs as usize } else { 1 };
         if n > 1 {
-            groups.insert(d.name.clone(), (var_decls.len(), n));
+            groups.insert(d.name.clone(), (var_decls.len(), n, dep));
         }
         for k in 0..n {
             if k == 0 {
@@ -1018,8 +1024,8 @@ pub fn disasm(comp: &Compiled) {
             Ins::PushNum(n) => println!("PUSH {}", n),
             Ins::PushStr(i) => println!("PUSHSTR {:?}", comp.strs[*i]),
             Ins::LoadVar(i) => println!("LOAD {}", comp.vars[*i].name),
-            Ins::LoadVarS(b, c) => println!("LOADS {}[1..{}]", comp.vars[*b].name, c),
-            Ins::StoreVarS(b, c) => println!("STORS {}[1..{}]", comp.vars[*b].name, c),
+            Ins::LoadVarS(b, c, dep) => println!("LOADS {}[1..{}]", comp.vars[*b].name, c),
+            Ins::StoreVarS(b, c, dep) => println!("STORS {}[1..{}]", comp.vars[*b].name, c),
             Ins::StoreVar(i) => println!("STORE {}", comp.vars[*i].name),
             Ins::Add => println!("ADD"),
             Ins::Sub => println!("SUB"),
@@ -1039,7 +1045,7 @@ pub fn disasm(comp: &Compiled) {
             Ins::Call(t) => println!("CALL {}", t),
             Ins::Ret => println!("RET"),
             Ins::DisplayVar(i) => println!("DISPV {}", comp.vars[*i].name),
-            Ins::DisplayVarS(b, c) => println!("DISPVS {}[1..{}]", comp.vars[*b].name, c),
+            Ins::DisplayVarS(b, c, dep) => println!("DISPVS {}[1..{}]", comp.vars[*b].name, c),
             Ins::DisplayStr(i) => println!("DISPS {:?}", comp.strs[*i]),
             Ins::DisplayNum(n) => println!("DISPN {}", n),
             Ins::Newline => println!("NL"),

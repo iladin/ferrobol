@@ -365,18 +365,26 @@ impl<'a> VM<'a> {
                     let v = self.stack.pop().ok_or("stack underflow")?;
                     self.vars[i] = VM::convert(v, &self.comp.vars[i]);
                 }
-                Ins::LoadVarS(base, count) => {
+                Ins::LoadVarS(base, count, dep) => {
                     let v = self.stack.pop().ok_or("stack underflow")?;
                     let Value::Num(s) = v else {
                         return Err("subscript must be numeric".into())
                     };
                     let sub = s / 100;
-                    if sub < 1 || sub > count as i64 {
-                        return Err(format!("subscript {} out of range 1..{}", sub, count));
+                    let bound = if dep == usize::MAX {
+                        count as i64
+                    } else {
+                        let Value::Num(v) = &self.vars[dep] else {
+                            return Err("DEPENDING ON variable must be numeric".into())
+                        };
+                        *v / 100
+                    };
+                    if sub < 1 || sub > bound {
+                        return Err(format!("subscript {} out of range 1..{}", sub, bound));
                     }
                     self.stack.push(self.vars[base + (sub - 1) as usize].clone());
                 }
-                Ins::StoreVarS(base, count) => {
+                Ins::StoreVarS(base, count, dep) => {
                     // stack order: [value, index] — index pushed last, so pop it first
                     let sv = self.stack.pop().ok_or("stack underflow")?;
                     let v = self.stack.pop().ok_or("stack underflow")?;
@@ -384,8 +392,16 @@ impl<'a> VM<'a> {
                         return Err("subscript must be numeric".into())
                     };
                     let sub = s / 100;
-                    if sub < 1 || sub > count as i64 {
-                        return Err(format!("subscript {} out of range 1..{}", sub, count));
+                    let bound = if dep == usize::MAX {
+                        count as i64
+                    } else {
+                        let Value::Num(v) = &self.vars[dep] else {
+                            return Err("DEPENDING ON variable must be numeric".into())
+                        };
+                        *v / 100
+                    };
+                    if sub < 1 || sub > bound {
+                        return Err(format!("subscript {} out of range 1..{}", sub, bound));
                     }
                     let idx = base + (sub - 1) as usize;
                     self.vars[idx] = VM::convert(v, &self.comp.vars[idx]);
@@ -500,14 +516,22 @@ impl<'a> VM<'a> {
                         Value::Num(n) => print!("{}", format_num(*n, d.dec_digits, d.int_digits)),
                     }
                 }
-                Ins::DisplayVarS(base, count) => {
+                Ins::DisplayVarS(base, count, dep) => {
                     let iv = self.stack.pop().ok_or("stack underflow")?;
                     let Value::Num(s) = iv else {
                         return Err("subscript must be numeric".into())
                     };
                     let sub = s / 100;
-                    if sub < 1 || sub > count as i64 {
-                        return Err(format!("subscript {} out of range 1..{}", sub, count));
+                    let bound = if dep == usize::MAX {
+                        count as i64
+                    } else {
+                        let Value::Num(v) = &self.vars[dep] else {
+                            return Err("DEPENDING ON variable must be numeric".into())
+                        };
+                        *v / 100
+                    };
+                    if sub < 1 || sub > bound {
+                        return Err(format!("subscript {} out of range 1..{}", sub, bound));
                     }
                     let idx = base + (sub - 1) as usize;
                     let d = &self.comp.vars[idx];
