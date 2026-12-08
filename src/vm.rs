@@ -454,6 +454,15 @@ impl<'a> VM<'a> {
                         }
                     }
                 }
+                Ins::Numval => {
+                    let v = self.stack.pop().ok_or("stack underflow")?;
+                    match v {
+                        Value::Str(s) => {
+                            self.stack.push(Value::Num(parse_number_str(&s)))
+                        }
+                        Value::Num(n) => self.stack.push(Value::Num(n)),
+                    }
+                }
                 Ins::FnInt => {
                     let v = self.stack.pop().ok_or("stack underflow")?;
                     match v {

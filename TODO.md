@@ -1,16 +1,16 @@
 # cobolc — status & next ideas
 
 ## Status (green)
-- 24-program suite passes on both backends (stack VM + Cranelift native .exe), output identical.
+- 26-program suite passes on both backends (stack VM + Cranelift native .exe), output identical.
 - Dual backends: `cobolc prog.cbl` (VM), `cobolc prog.cbl --native` (standalone exe via rust-lld).
 - Constant folding with jump/call target remapping (bytecode.rs: fold_constants).
-- Intrinsics: LENGTH, INTEGER, MAX, MIN, SUM, MEAN (numeric results scaled ×100).
+- Intrinsics: LENGTH, INTEGER, MAX, MIN, SUM, MEAN, NUMVAL (numeric results scaled ×100).
+- Subscripted MOVE targets (MOVE x TO T(I)).
 - OCCURS tables with runtime subscripts (LoadVarS/StoreVarS, bounds-checked on both backends).
 
 ## Next ideas (pick one)
-- MOVE ... TO ELEM(I) (subscripted move target); DISPLAY of subscripted vars.
+- DISPLAY / MOVE-source with subscripts (T(I) on the read side of MOVE/DISPLAY).
 - REDEFINES clauses (shared-storage overlay).
-- NUMVAL / string intrinsics (need runtime helpers in native).
 - OCCURS DEPENDING ON (variable-length tables).
 - Dead-code elimination pass; native basic-block merging for speed.
 

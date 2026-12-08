@@ -51,7 +51,7 @@ stored as exact i64 fixed-point scaled by 100.
   `ADD a TO b GIVING c` (c = a + b, b unchanged),
   `SUBTRACT a FROM b GIVING c` (c = b − a)
 - `COMPUTE x = a + b * (c - d) / e` (parens, unary minus, exact decimals)
-- Intrinsic functions in COMPUTE expressions: `LENGTH(x)`, `INTEGER(x)`, `MAX(a,b,...)`, `MIN(a,b,...)`, `SUM(a,b,...)`, `MEAN(a,b,...)` (results truncated, consistent with `/`)
+- Intrinsic functions in COMPUTE expressions: `LENGTH(x)`, `INTEGER(x)`, `MAX(a,b,...)`, `MIN(a,b,...)`, `SUM(a,b,...)`, `MEAN(a,b,...)`, `NUMVAL(s)` (results truncated, consistent with `/`)
 - `OCCURS n TIMES` tables with runtime subscripts: `ELEM(I)` reads and
   `COMPUTE ELEM(I) = ...` and `MOVE ... TO ELEM(I)`
   writes, bounds-checked (1..=n) on both backends

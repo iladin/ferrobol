@@ -25,6 +25,7 @@ pub enum Ins {
     LOr,
     /// Intrinsic functions (COMPUTE expressions)
     FnLen,
+    Numval,
     FnInt,
     FnMax,
     FnMin,
@@ -218,6 +219,13 @@ impl CG {
             }
             Expr::Call { name, args } => {
                 match name.as_str() {
+                    "NUMVAL" => {
+                        if args.len() != 1 {
+                            return Err("NUMVAL takes exactly 1 argument".into());
+                        }
+                        self.gen_expr(&args[0])?;
+                        self.emit(Ins::Numval);
+                    }
                     "LENGTH" | "INTEGER" => {
                         if args.len() != 1 {
                             return Err(format!("{} takes exactly 1 argument", name));
@@ -1002,6 +1010,7 @@ pub fn disasm(comp: &Compiled) {
             Ins::LAnd => println!("LAND"),
             Ins::LOr => println!("LOR"),
             Ins::FnLen => println!("FNLEN"),
+            Ins::Numval => println!("NUMVAL"),
             Ins::FnInt => println!("FNINT"),
             Ins::FnMax => println!("FNMAX"),
             Ins::FnMin => println!("FNMIN"),

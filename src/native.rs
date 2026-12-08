@@ -1847,6 +1847,21 @@ impl Nat {
                                 }
                             }
                         }
+                        Ins::Numval => {
+                            let (v, ty) = cx.pop();
+                            match ty {
+                                StTy::Str(n) => {
+                                    let x = cx.call("rt_parse_num",
+                                        &[v, cx.c(n as i64)]).unwrap();
+                                    cx.push_num(x);
+                                    cx.br(next);
+                                }
+                                StTy::Num => {
+                                    cx.push_num(v);
+                                    cx.br(next);
+                                }
+                            }
+                        }
                         Ins::FnInt => {
                             let (a, ty) = cx.pop();
                             match ty {

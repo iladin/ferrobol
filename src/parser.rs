@@ -14,7 +14,7 @@ const STMT_KEYWORDS: &[&str] = &[
 ];
 
 /// Intrinsic functions usable inside COMPUTE expressions.
-const FUNCS: &[&str] = &["LENGTH", "INTEGER", "MAX", "MIN", "SUM", "MEAN"];
+const FUNCS: &[&str] = &["LENGTH", "INTEGER", "MAX", "MIN", "SUM", "MEAN", "NUMVAL"];
 
 pub struct Parser {
     toks: Vec<Tok>,
