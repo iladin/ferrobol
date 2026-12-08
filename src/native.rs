@@ -1661,8 +1661,8 @@ impl Nat {
                             cx.brif(bad, errb, okb);
                             cx.at(errb);
                             cx.call("rt_err",
-                                &[cx.iadd(cx.sym("errmsg"), cx.c(0)),
-                                  cx.c(21)]);
+                                &[cx.iadd(cx.sym("strs"), cx.c(strs[0].0 as i64)),
+                                  cx.c(strs[0].1 as i64)]);
                             cx.retn(cx.c(1));
                             cx.at(okb);
                             let sl = &vars[*base];
@@ -1697,8 +1697,8 @@ impl Nat {
                             cx.brif(bad, errb, okb);
                             cx.at(errb);
                             cx.call("rt_err",
-                                &[cx.iadd(cx.sym("errmsg"), cx.c(0)),
-                                  cx.c(21)]);
+                                &[cx.iadd(cx.sym("strs"), cx.c(strs[0].0 as i64)),
+                                  cx.c(strs[0].1 as i64)]);
                             cx.retn(cx.c(1));
                             cx.at(okb);
                             let sl = &vars[*base];
@@ -1760,8 +1760,8 @@ impl Nat {
                                             zb, db);
                                     cx.at(zb);
                                     cx.call("rt_err",
-                                        &[cx.iadd(cx.sym("errmsg"), cx.c(0)),
-                                          cx.c(17)]); // "division by zero"
+                                        &[cx.iadd(cx.sym("strs"), cx.c(strs[1].0 as i64)),
+                                          cx.c(strs[1].1 as i64)]);
                                     cx.retn(cx.c(1)); // never returns (ExitProcess)
                                     cx.at(db);
                                     let q = cx.sdiv(cx.imul(a, cx.c(100)), b);
@@ -1805,8 +1805,8 @@ impl Nat {
                                     cx.br(eb);
                                     cx.at(eb);
                                     cx.call("rt_err",
-                                        &[cx.iadd(cx.sym("errmsg"), cx.c(0)),
-                                          cx.c(24)]); // "type mismatch in comparison"
+                                        &[cx.iadd(cx.sym("strs"), cx.c(strs[2].0 as i64)),
+                                          cx.c(strs[2].1 as i64)]);
                                     cx.br(next);
                                     continue;
                                 }
@@ -1851,8 +1851,8 @@ impl Nat {
                                     // type error at runtime: exit(1), same
                                     // pattern as division by zero
                                     cx.call("rt_err",
-                                        &[cx.iadd(cx.sym("errmsg"), cx.c(0)),
-                                          cx.c(17)]);
+                                        &[cx.iadd(cx.sym("strs"), cx.c(strs[3].0 as i64)),
+                                          cx.c(strs[3].1 as i64)]);
                                     cx.retn(cx.c(1));
                                 }
                             }
@@ -1882,8 +1882,8 @@ impl Nat {
                                 }
                                 StTy::Str(_) => {
                                     cx.call("rt_err",
-                                        &[cx.iadd(cx.sym("errmsg"), cx.c(0)),
-                                          cx.c(17)]);
+                                        &[cx.iadd(cx.sym("strs"), cx.c(strs[3].0 as i64)),
+                                          cx.c(strs[3].1 as i64)]);
                                     cx.retn(cx.c(1));
                                 }
                             }
@@ -1955,8 +1955,8 @@ impl Nat {
                             cx.brif(bad, errb, okb);
                             cx.at(errb);
                             cx.call("rt_err",
-                                &[cx.iadd(cx.sym("errmsg"), cx.c(0)),
-                                  cx.c(21)]);
+                                &[cx.iadd(cx.sym("strs"), cx.c(strs[0].0 as i64)),
+                                  cx.c(strs[0].1 as i64)]);
                             cx.retn(cx.c(1));
                             cx.at(okb);
                             let sl = &vars[*base];

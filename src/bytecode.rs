@@ -923,7 +923,12 @@ pub fn compile(prog: &Program) -> Result<Compiled, String> {
     }
 
     let mut cg = CG {
-        strs: Vec::new(),
+        strs: vec![
+            "subscript out of range".to_string(),
+            "division by zero".to_string(),
+            "type mismatch in comparison".to_string(),
+            "runtime error".to_string(),
+        ],
         var_index,
         groups,
         cond_index: HashMap::new(),
