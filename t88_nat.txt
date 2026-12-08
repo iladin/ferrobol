@@ -1,3 +1,0 @@
-compiled T (2 data items, 1 paragraphs, 6 instructions)
-native: t88.obj -> t88.exe
-yes

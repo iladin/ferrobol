@@ -1,4 +1,4 @@
-compiled GIVING-T (4 data items, 1 paragraphs, 53 instructions)
+compiled GIVING-T (4 data items, 1 paragraphs, 52 instructions)
 A+B GIVING C: 12.75
 A TO B GIVING D: 12.75
 B untouched: 02.25

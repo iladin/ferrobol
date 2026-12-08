@@ -41,7 +41,12 @@ PROCEDURE DIVISION.
 variables), and `88`-level condition names (`VALUE n`, `VALUE n THRU m`,
 `VALUE "literal"`). Alphanumerics are space-padded to fixed length and
 right-trimmed on display; numerics are zero-padded per the PIC and
-stored as exact i64 fixed-point scaled by 100.
+stored as exact i64 fixed-point scaled by 100. `USAGE INDEX` items
+(numeric, subscript-friendly) and `REDEFINES` overlays are supported:
+a redefining item shares its target's storage at the value level —
+storing to either alias converts and propagates to the other (byte-level
+zoned-decimal semantics are approximated; REDEFINES on OCCURS tables
+and chained redefinitions are rejected at compile time).
 
 **Statements:**
 - `DISPLAY` (strings, variables, numbers; multiple items per line)
@@ -71,6 +76,12 @@ stored as exact i64 fixed-point scaled by 100.
 - `UNSTRING src DELIMITED BY "," INTO w1 w2 w3 ... TALLYING cnt`
 - `INSPECT v TALLYING n FOR ALL "x"` and
   `INSPECT v REPLACING ALL "x" BY "y"`
+- `SET idx TO n`, `SET idx UP BY n`, `SET idx DOWN BY n` — index-style
+  assignment; index items are plain numeric variables, so `T(IDX)`
+  subscripts work directly. String operands are rejected.
+- `ROUNDED` on `COMPUTE` / `ADD` / `SUBTRACT` / `MULTIPLY` / `DIVIDE`:
+  the result is rounded to the receiving field's decimal places (half
+  away from zero), e.g. `COMPUTE B = A / 3 ROUNDED` with `B PIC 9(3)`
 - `COPY bookname.` — textual inclusion of a `.cpy` copybook (searched in
   the including file's directory, then its `copybooks/` subdir); COPYs
   may nest inside copybooks (max depth 16); keyword is case-insensitive;

@@ -1,0 +1,10 @@
+compiled REDEFTEST (4 data items, 1 paragraphs, 31 instructions)
+012.50
+000012
+ABC123
+000.00
+000.00
+000007
+000045
+000099
+099.00

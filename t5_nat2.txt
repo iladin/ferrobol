@@ -1,4 +1,4 @@
-compiled T5 (16 data items, 1 paragraphs, 70 instructions)
+compiled T5 (16 data items, 1 paragraphs, 69 instructions)
 88 numeric: OK
 88 range: not err
 88 ANY: true

@@ -1,0 +1,7 @@
+compiled FUNCS-T (5 data items, 1 paragraphs, 43 instructions)
+LENGTH(NAME): 10
+INTEGER(A): 12.00
+MAX: 12.34
+MIN: 05.67
+SUM: 18.01
+MEAN: 09.00

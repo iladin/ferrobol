@@ -1,7 +1,7 @@
 # cobolc — status & next ideas
 
 ## Status (green)
-- 33-program suite passes on both backends (stack VM + Cranelift native .exe), output identical; negative tests live in neg/ (must exit 1).
+- 36-program suite passes on both backends (stack VM + Cranelift native .exe), output identical; negative tests live in neg/ (must exit 1).
 - Dual backends: `cobolc prog.cbl` (VM), `cobolc prog.cbl --native` (standalone exe via rust-lld).
 - Constant folding with jump/call target remapping (bytecode.rs: fold_constants).
 - Intrinsics: LENGTH, INTEGER, MAX, MIN, SUM, MEAN, NUMVAL (numeric results scaled ×100).
@@ -12,13 +12,19 @@
 - OCCURS tables with runtime subscripts (LoadVarS/StoreVarS, bounds-checked on both backends).
 
 ## Done since last check
+- ROUNDED clause: `ROUNDED` on COMPUTE/ADD/SUBTRACT/MULTIPLY/DIVIDE rounds the result to the receiving field's decimal places (half away from zero) via the new Ins::Round opcode; both backends; test rounded.cbl
+- SET/INDEX: `SET v TO n`, `SET v UP BY n`, `SET v DOWN BY n` (desugared to MOVE/ADD/SUBTRACT in the parser); `USAGE INDEX` data clause accepted; string operands rejected (neg/setstr.cbl); test setidx.cbl
+- REDEFINES: overlay items link in VarDecl (`link`); every named-variable store propagates via the new Ins::AliasCopy (converts Num<->Str per the partner's PIC); init values propagate in vm::init_values (shared by VM and native, later declaration wins); REDEFINES on OCCURS tables / unknown targets / chained redefinitions rejected at compile time; tests redef.cbl, neg/redef-unknown.cbl, neg/redef-table.cbl
 - COPY book/replace: textual `.cpy` inclusion in main.rs (expand_copies), searches source dir then copybooks/, nested COPYs (depth<=16), case-insensitive keyword scan; REPLACING not supported; tests copytest.cbl (nested), neg/copymiss.cbl
 - Dead-code elimination: unreachable code removed (BFS reachability from pc 0 + jump/call targets), branch targets remapped; test dead.cbl
 - Nested (multi-dimensional) OCCURS tables: `GRID OCCURS 3 TIMES OCCURS 4 TIMES`, accessed `GRID(I,J)` or `GRID(I)(J)`; per-dimension bounds checks via the new Ins::Raise opcode; flat index `1 + sum (idx_j-1)*stride_j` composed in codegen (VM/native subscript opcodes unchanged); tests nested.cbl, chained.cbl, neg/oob.cbl
 
 ## Next ideas (pick one)
-- REDEFINES clauses (shared-storage overlay).
-- Native basic-block merging for speed.
+- Native basic-block merging for speed (currently one Cranelift block per instruction).
+- REDEFINES on OCCURS tables (needs per-element alias propagation).
+- Zoned-decimal byte-level REDEFINES semantics (current model converts values).
+- SET with multiple targets (`SET a, b TO n`) and POINTER usage.
+- NOTE: reference files (*_vm.txt / *_nat2.txt) are uncommitted; they were stale (pre-DCE instruction counts) and were regenerated 2026-12-08 — commit them.
 
 ## Gotchas learned
 - Paragraph code is emitted per-chunk and concatenated; branch targets patched directly with paragraph-local positions are WRONG — always register fixups (Target::Label + new_label) so the layout bases get added.

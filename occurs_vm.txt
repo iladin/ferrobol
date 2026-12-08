@@ -1,0 +1,3 @@
+compiled OCCURS-T (3 data items, 1 paragraphs, 56 instructions)
+TOT: 016.65
+ELEM(3): 003.33

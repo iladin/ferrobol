@@ -16,6 +16,7 @@ use cranelift_module::{default_libcall_names, DataDescription, DataId, FuncId, L
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use crate::ast::{CmpOp, Item};
 use crate::bytecode::*;
+use crate::vm::{init_values, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -945,20 +946,20 @@ impl Nat {
 
     fn declare_all(&mut self, comp: &Compiled) -> Res<()> {
         // ---- data objects ----
-        // __vars is rebuilt above; re-emit with initial contents.
+        // __vars is rebuilt from the shared initial-value computation
+        // (defaults + VALUE clauses + REDEFINES propagation), serialized
+        // to the native layout: 8-byte LE numerics, space-padded alnum.
         let mut vars_bytes: Vec<u8> = Vec::new();
-        for (d, slot) in comp.vars.iter().zip(self.vars.iter()) {
-            if d.alnum {
-                let mut b = vec![b' '; slot.len];
-                if let Some(Item::Str(s)) = &d.init {
+        for (v, slot) in init_values(comp).iter().zip(self.vars.iter()) {
+            match v {
+                Value::Str(s) => {
+                    let mut b = vec![b' '; slot.len];
                     let sb = s.as_bytes();
                     let m = sb.len().min(slot.len);
                     b[..m].copy_from_slice(&sb[..m]);
+                    vars_bytes.extend_from_slice(&b);
                 }
-                vars_bytes.extend_from_slice(&b);
-            } else {
-                let v = match &d.init { Some(Item::Num(n)) => *n, _ => 0 };
-                vars_bytes.extend_from_slice(&v.to_le_bytes());
+                Value::Num(n) => vars_bytes.extend_from_slice(&n.to_le_bytes()),
             }
         }
         self.def_data("vars", Linkage::Local, true, vars_bytes)?;
@@ -2159,6 +2160,58 @@ impl Nat {
                             let h = cx.ld(cx.sym("files"), (*fidx * 8) as i32);
                             cx.call("closehandle", &[h]);
                             cx.st(cx.sym("files"), (*fidx * 8) as i32, cx.c(0));
+                            cx.br(next);
+                        }
+                        Ins::Round(m) => {
+                            // round top to a multiple of m, half away from zero
+                            let (a, _) = cx.pop();
+                            let mm = cx.c(*m);
+                            let q = cx.sdiv(a, mm);
+                            let r = cx.srem(a, mm);
+                            let r2 = cx.iadd(r, r);
+                            let negm = cx.isub(cx.c(0), mm);
+                            let up = cx.icmp(IntCC::SignedGreaterThanOrEqual, r2, mm);
+                            let dn = cx.icmp(IntCC::SignedLessThanOrEqual, r2, negm);
+                            let tie = cx.bor(up, dn);
+                            let nega = cx.icmp(IntCC::SignedLessThan, a, cx.c(0));
+                            let delta = cx.sel(nega, cx.c(-1), cx.c(1));
+                            let bumped = cx.iadd(q, delta);
+                            let res = cx.imul(cx.sel(tie, bumped, q), mm);
+                            cx.push_num(res);
+                            cx.br(next);
+                        }
+                        Ins::AliasCopy { src, dst } => {
+                            // keep a REDEFINES partner slot in sync, converting
+                            // between numeric and alphanumeric views
+                            let sd = &vars[*src];
+                            let dd = &vars[*dst];
+                            let sa = cx.iadd(cx.sym("vars"), cx.c(sd.off as i64));
+                            let da = cx.iadd(cx.sym("vars"), cx.c(dd.off as i64));
+                            if sd.alnum {
+                                if dd.alnum {
+                                    let m = sd.len.min(dd.len);
+                                    if m > 0 {
+                                        cx.call("rt_copy", &[da, sa, cx.c(m as i64)]);
+                                    }
+                                    if dd.len > m {
+                                        cx.call("rt_pad", &[cx.iadd(da, cx.c(m as i64)),
+                                                          cx.c((dd.len - m) as i64)]);
+                                    }
+                                } else {
+                                    let x = cx.call("rt_parse_num",
+                                        &[sa, cx.c(sd.len as i64)]).unwrap();
+                                    cx.st(cx.sym("vars"), dd.off as i32, x);
+                                }
+                            } else {
+                                let v = cx.ld(sa, 0);
+                                if dd.alnum {
+                                    cx.call("rt_format_num",
+                                        &[da, v, cx.c(dd.dec as i64),
+                                          cx.c(dd.int as i64), cx.c(dd.len as i64)]);
+                                } else {
+                                    cx.st(cx.sym("vars"), dd.off as i32, v);
+                                }
+                            }
                             cx.br(next);
                         }
                         Ins::StrCat { .. } | Ins::StrSplit { .. }

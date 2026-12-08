@@ -1,1 +1,1 @@
-compiled TORG (1 data items, 1 paragraphs, 7 instructions)
+compiled TORG (1 data items, 1 paragraphs, 6 instructions)

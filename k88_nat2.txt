@@ -1,3 +1,3 @@
-compiled K88 (3 data items, 1 paragraphs, 13 instructions)
+compiled K88 (3 data items, 1 paragraphs, 12 instructions)
 A is mid
 A not tiny

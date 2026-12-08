@@ -1,2 +1,2 @@
-compiled BENCH (2 data items, 1 paragraphs, 18 instructions)
+compiled BENCH (2 data items, 1 paragraphs, 17 instructions)
 X=010100000.00

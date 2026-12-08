@@ -1,0 +1,2 @@
+compiled CHAINED-T (2 data items, 1 paragraphs, 101 instructions)
+05 00 00

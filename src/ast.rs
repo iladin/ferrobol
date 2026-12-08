@@ -35,11 +35,11 @@ pub enum Stmt {
     /// `base` is the TO/FROM operand (None for a bare GIVING form, which
     /// seeds from zero); `into` is the destination (the GIVING target when
     /// present, else `base`).
-    Add { operands: Vec<Operand>, base: Option<String>, into: String },
-    Subtract { operands: Vec<Operand>, base: Option<String>, into: String },
-    Compute { var: String, sub: Option<Vec<Expr>>, expr: Expr },
-    Multiply { a: Operand, b: Operand, by: bool, giving: Option<String> },
-    Divide { a: Operand, b: Operand, by: bool, giving: Option<String> },
+    Add { operands: Vec<Operand>, base: Option<String>, into: String, rounded: bool },
+    Subtract { operands: Vec<Operand>, base: Option<String>, into: String, rounded: bool },
+    Compute { var: String, sub: Option<Vec<Expr>>, expr: Expr, rounded: bool },
+    Multiply { a: Operand, b: Operand, by: bool, giving: Option<String>, rounded: bool },
+    Divide { a: Operand, b: Operand, by: bool, giving: Option<String>, rounded: bool },
     If { cond: Cond, then_body: Vec<Stmt>, else_body: Vec<Stmt> },
     PerformPara(String),
     PerformTimes { count: i64, body: Vec<Stmt> },
@@ -169,6 +169,7 @@ pub struct DataItem {
     pub cond88: Option<Cond88Spec>, // set when level == 88
     pub occurs: Vec<i32>, // OCCURS dimensions (empty = plain item; several = nested table)
     pub odo: Option<String>, // DEPENDING ON var name (None = fixed-length table)
+    pub redefines: Option<String>, // REDEFINES <name>: this item overlays that one
 }
 
 #[derive(Debug)]

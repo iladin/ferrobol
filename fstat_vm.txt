@@ -1,4 +1,4 @@
-compiled FSTAT (4 data items, 1 paragraphs, 53 instructions)
+compiled FSTAT (4 data items, 1 paragraphs, 52 instructions)
 write-closed: 35
 open-out:    00
 write1:      00

@@ -1,0 +1,3 @@
+compiled DCE-T (2 data items, 2 paragraphs, 19 instructions)
+X: 05
+I: 01

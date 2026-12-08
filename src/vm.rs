@@ -73,40 +73,74 @@ pub fn trim_end(s: &str) -> &str {
     s.trim_end()
 }
 
+/// Round `a` (scaled by 100) to a multiple of `m` (10 or 100), half away
+/// from zero — COBOL ROUNDED semantics against the receiving field's
+/// decimal places.
+pub fn round_scaled(a: i64, m: i64) -> i64 {
+    let q = a / m; // Rust division truncates toward zero
+    let r = a % m;
+    let r2 = r.wrapping_mul(2);
+    let bumped = if r2 >= m || r2 <= -m {
+        if a >= 0 { q + 1 } else { q - 1 }
+    } else {
+        q
+    };
+    bumped * m
+}
+
+/// Build the initial variable values for a program: field defaults, then
+/// VALUE clauses (converted to each field's type), then REDEFINES
+/// propagation — for each overlay pair the later-declared item's VALUE
+/// wins and the other slot receives the converted value.
+pub fn init_values(comp: &Compiled) -> Vec<Value> {
+    let mut vars: Vec<Value> = comp.vars.iter().map(|d| {
+        if d.alnum {
+            Value::Str(" ".repeat(d.len.max(0) as usize))
+        } else {
+            Value::Num(0)
+        }
+    }).collect();
+    // apply VALUE clauses in declaration order
+    for (i, d) in comp.vars.iter().enumerate() {
+        if let Some(init) = &d.init {
+            let v = match init {
+                // Item::Num is already scaled by 100
+                Item::Num(n) => Value::Num(*n),
+                Item::Str(s) => Value::Str(s.clone()),
+                Item::Var(src) => {
+                    match comp.vars.iter().position(|x| x.name == *src) {
+                        Some(j) => vars[j].clone(),
+                        None => continue,
+                    }
+                }
+                Item::Sub(..) => continue,
+            };
+            vars[i] = VM::convert(v, d);
+        }
+    }
+    // REDEFINES overlays: sync the pair. Each pair is handled once, at the
+    // lower slot; the higher (later-declared) slot's VALUE wins if present.
+    for i in 0..vars.len() {
+        if let Some(j) = comp.vars[i].link {
+            if j < i {
+                continue;
+            }
+            let b_wins = comp.vars[j].init.is_some();
+            let (src, dst) = if b_wins { (j, i) } else { (i, j) };
+            vars[dst] = VM::convert(vars[src].clone(), &comp.vars[dst]);
+        }
+    }
+    vars
+}
+
 impl<'a> VM<'a> {
     pub fn new(comp: &'a Compiled) -> Self {
-        let mut vars = Vec::new();
-        for d in &comp.vars {
-            let v = if d.alnum {
-                Value::Str(" ".repeat(d.len.max(0) as usize))
-            } else {
-                Value::Num(0)
-            };
-            vars.push(v);
-        }
-        // apply VALUE clauses in declaration order
-        for (i, d) in comp.vars.iter().enumerate() {
-            if let Some(init) = &d.init {
-                let v = match init {
-                    // Item::Num is already scaled by 100
-                    Item::Num(n) => Value::Num(*n),
-                    Item::Str(s) => Value::Str(s.clone()),
-                    Item::Sub(..) => unreachable!("subscript not valid in VALUE clause"),
-                    Item::Var(src) => {
-                        match comp.vars.iter().position(|x| x.name == *src) {
-                            Some(j) => vars[j].clone(),
-                            None => continue,
-                        }
-                    }
-                };
-                vars[i] = VM::convert(v, d);
-            }
-        }
+        let vars = init_values(comp);
         VM { comp, stack: Vec::new(), callstack: Vec::new(), vars,
              files: HashMap::new(), pc: 0 }
     }
 
-    fn convert(v: Value, d: &VarDecl) -> Value {
+    pub fn convert(v: Value, d: &VarDecl) -> Value {
         if d.alnum {
             let len = d.len.max(0) as usize;
             let s = match v {
@@ -633,6 +667,19 @@ impl<'a> VM<'a> {
                     self.stack.push(Value::Num(if ok { 1 } else { 0 }));
                 }
                 Ins::CloseFile { fidx } => { self.files.remove(&fidx); }
+                Ins::Round(m) => {
+                    let v = self.stack.pop().ok_or("stack underflow")?;
+                    match v {
+                        Value::Num(a) => self.stack.push(Value::Num(round_scaled(a, m))),
+                        Value::Str(_) => {
+                            return Err("ROUNDED requires a numeric value".into())
+                        }
+                    }
+                }
+                Ins::AliasCopy { src, dst } => {
+                    let v = self.vars[src].clone();
+                    self.vars[dst] = VM::convert(v, &self.comp.vars[dst]);
+                }
                 Ins::Halt => return Ok(()),
                 Ins::Raise(i) => return Err(self.comp.strs[i].clone()),
             }

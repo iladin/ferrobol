@@ -1,2 +1,2 @@
-compiled T (2 data items, 1 paragraphs, 6 instructions)
+compiled T (2 data items, 1 paragraphs, 5 instructions)
 yes

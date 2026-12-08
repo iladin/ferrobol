@@ -1,0 +1,3 @@
+compiled NUMVAL-T (3 data items, 1 paragraphs, 15 instructions)
+N: 12.34
+N: 15.84

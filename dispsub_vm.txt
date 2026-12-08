@@ -1,0 +1,4 @@
+compiled DISSUB (3 data items, 1 paragraphs, 25 instructions)
+T(2): 02.22
+T(I): 02.22
+NT(1):ab

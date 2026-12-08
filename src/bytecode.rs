@@ -63,6 +63,14 @@ pub enum Ins {
     /// `fidx`. Pushes Num(1) on success, Num(0) at end-of-file.
     ReadRec { fidx: usize, rec: usize, len: usize, st: usize },
     CloseFile { fidx: usize },
+    /// Round the top Num to a multiple of the given step (10 or 100),
+    /// half away from zero — the ROUNDED clause, to the receiving field's
+    /// decimal places.
+    Round(i64),
+    /// Copy var slot `src` into slot `dst`, converting between numeric and
+    /// alphanumeric views as the declarations require. Used to keep REDEFINES
+    /// overlays in sync after either alias is stored to.
+    AliasCopy { src: usize, dst: usize },
 }
 
 /// Sentinel for "this FD has no STATUS area".
@@ -104,9 +112,11 @@ pub struct VarDecl {
     pub name: String,
     pub alnum: bool,
     pub int_digits: i32,
-    pub dec_digits: i32,
     pub len: i32,
+    pub dec_digits: i32,
     pub init: Option<Item>,
+    /// REDEFINES partner slot (set on both sides of the pair).
+    pub link: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -462,6 +472,31 @@ impl CG {
         id
     }
 
+    /// Propagate a store into slot `slot` to its REDEFINES partner, if any.
+    fn emit_alias(&mut self, slot: usize) {
+        if let Some(partner) = self.var_decls[slot].link {
+            self.emit(Ins::AliasCopy { src: slot, dst: partner });
+        }
+    }
+
+    /// Store the top-of-stack value into slot `d`. Applies ROUNDED first
+    /// (round to a multiple of the receiving field's last decimal step,
+    /// half away from zero) and keeps any REDEFINES partner slot in sync.
+    /// Not applied to subscripted stores (REDEFINES on tables is rejected
+    /// at compile time anyway).
+    fn emit_store(&mut self, d: usize, rounded: bool) -> Result<(), String> {
+        if rounded {
+            let dec = self.var_decls[d].dec_digits;
+            if (0..2).contains(&dec) {
+                let m = 10i64.pow((2 - dec) as u32);
+                self.emit(Ins::Round(m));
+            }
+        }
+        self.emit(Ins::StoreVar(d));
+        self.emit_alias(d);
+        Ok(())
+    }
+
     fn gen_stmt(&mut self, s: &Stmt) -> Result<(), String> {
         match s {
             Stmt::GoBack | Stmt::StopRun => self.emit(Ins::Halt),
@@ -497,32 +532,32 @@ impl CG {
                     }
                     None => {
                         let d = self.var_id(dst)?;
-                        self.emit(Ins::StoreVar(d));
+                        self.emit_store(d, false)?;
                     }
                 }
             }
 
-            Stmt::Add { operands, base, into } => {
+            Stmt::Add { operands, base, into, rounded } => {
                 self.gen_arith_seed(base)?;
                 for op in operands {
                     self.push_operand(op)?;
                     self.emit(Ins::Add);
                 }
                 let d = self.var_id(into)?;
-                self.emit(Ins::StoreVar(d));
+                self.emit_store(d, *rounded)?;
             }
 
-            Stmt::Subtract { operands, base, into } => {
+            Stmt::Subtract { operands, base, into, rounded } => {
                 self.gen_arith_seed(base)?;
                 for op in operands {
                     self.push_operand(op)?;
                     self.emit(Ins::Sub);
                 }
                 let d = self.var_id(into)?;
-                self.emit(Ins::StoreVar(d));
+                self.emit_store(d, *rounded)?;
             }
 
-            Stmt::Compute { var, sub, expr } => {
+            Stmt::Compute { var, sub, expr, rounded } => {
                 self.gen_expr(expr)?;
                 match sub {
                     Some(idxs) => {
@@ -531,7 +566,7 @@ impl CG {
                     }
                     None => {
                         let d = self.var_id(var)?;
-                        self.emit(Ins::StoreVar(d));
+                        self.emit_store(d, *rounded)?;
                     }
                 }
             }
@@ -592,6 +627,7 @@ impl CG {
                 let len = self.var_decls[rec].len as usize;
                 let st = *self.file_status.get(&fidx).unwrap_or(&NO_STATUS);
                 self.emit(Ins::ReadRec { fidx, rec, len, st });
+                self.emit_alias(rec);
                 if at_end.is_empty() {
                     // discard the success flag
                     let lnext = self.new_label();
@@ -614,7 +650,7 @@ impl CG {
                 self.emit(Ins::CloseFile { fidx });
             }
 
-            Stmt::Multiply { a, b, by: _, giving } => {
+            Stmt::Multiply { a, b, by: _, giving, rounded } => {
                 let target = match giving {
                     Some(g) => self.var_id(g)?,
                     None => match b {
@@ -627,10 +663,10 @@ impl CG {
                 self.push_operand(a)?;
                 self.push_operand(b)?;
                 self.emit(Ins::Mul);
-                self.emit(Ins::StoreVar(target));
+                self.emit_store(target, *rounded)?;
             }
 
-            Stmt::Divide { a, b, by, giving } => {
+            Stmt::Divide { a, b, by, giving, rounded } => {
                 // Div computes dividend / divisor (push dividend, then divisor).
                 // DIVIDE a BY b    -> a / b ; DIVIDE a INTO b -> b / a
                 let (target, dividend, divisor) = if *by {
@@ -659,7 +695,7 @@ impl CG {
                 self.push_operand(dividend)?;
                 self.push_operand(divisor)?;
                 self.emit(Ins::Div);
-                self.emit(Ins::StoreVar(target));
+                self.emit_store(target, *rounded)?;
             }
 
             Stmt::Evaluate { subject, whens, other } => {
@@ -727,6 +763,7 @@ impl CG {
                     desc_parts.push(StrPartDesc { src: ssrc, delim: Some(delim) });
                 }
                 self.emit(Ins::StrCat { parts: desc_parts, dst });
+                self.emit_alias(dst);
             }
 
             Stmt::Unstring { src, default_delim, dests, tally } => {
@@ -800,6 +837,7 @@ impl CG {
                     dec_digits: 0,
                     len: 11,
                     init: None,
+                    link: None,
                 });
                 self.emit(Ins::PushNum(0));
                 self.emit(Ins::StoreVar(ctr));
@@ -954,7 +992,35 @@ pub fn compile(prog: &Program) -> Result<Compiled, String> {
                 dec_digits: d.dec_digits,
                 len: d.len,
                 init: if k == 0 { d.value.clone() } else { None },
+                link: None,
             });
+        }
+        // REDEFINES: link this item's slot with the original's. Both keep
+        // their own slot; every store to either side propagates through an
+        // AliasCopy instruction (see CG::emit_store).
+        if let Some(orig) = &d.redefines {
+            if !d.occurs.is_empty() || d.odo.is_some() {
+                return Err(format!(
+                    "REDEFINES '{}': cannot combine with OCCURS", d.name));
+            }
+            if groups.contains_key(orig) {
+                return Err(format!(
+                    "REDEFINES '{}': '{}' is an OCCURS table (overlaying tables not supported)",
+                    d.name, orig));
+            }
+            let os = *var_index.get(orig.as_str()).ok_or_else(|| {
+                format!("REDEFINES '{}': '{}' is not a defined data item", d.name, orig)
+            })?;
+            if var_decls[os].link.is_some() {
+                return Err(format!(
+                    "REDEFINES '{}': '{}' is itself a REDEFINES (chaining not supported)",
+                    d.name, orig));
+            }
+            let ns = *var_index.get(d.name.as_str()).ok_or_else(|| {
+                format!("REDEFINES '{}': internal error resolving own slot", d.name)
+            })?;
+            var_decls[os].link = Some(ns);
+            var_decls[ns].link = Some(os);
         }
     }
     let mut para_map: HashMap<String, usize> = HashMap::new();
@@ -1167,6 +1233,9 @@ pub fn disasm(comp: &Compiled) {
                 "READR slot={} -> {} ({} bytes){}", fidx, comp.vars[*rec].name, len,
                 if *st != NO_STATUS { format!(" status={}", comp.vars[*st].name) } else { String::new() }),
             Ins::CloseFile { fidx } => println!("CLOSEF slot={}", fidx),
+            Ins::Round(m) => println!("ROUND step={}", m),
+            Ins::AliasCopy { src, dst } => println!(
+                "ALIAS {} := {}", comp.vars[*dst].name, comp.vars[*src].name),
             Ins::StrCat { parts, dst } => {
                 println!("STRCAT -> {} ({} parts)", comp.vars[*dst].name, parts.len())
             }

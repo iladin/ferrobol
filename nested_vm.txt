@@ -1,0 +1,2 @@
+compiled NESTED-T (3 data items, 3 paragraphs, 148 instructions)
+11 14 23 34

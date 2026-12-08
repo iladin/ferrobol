@@ -1,0 +1,3 @@
+compiled MVSRC (3 data items, 1 paragraphs, 28 instructions)
+X: 03.33
+SUM: 06.66

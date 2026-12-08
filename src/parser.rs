@@ -11,6 +11,7 @@ const STMT_KEYWORDS: &[&str] = &[
     "STRING", "UNSTRING", "INTO", "DELIMITED", "TALLYING", "INSPECT",
     "REPLACING", "CONTINUE", "EXIT", "GIVING", "NEXT", "SENTENCE",
     "OPEN", "WRITE", "READ", "CLOSE", "AT", "END", "INPUT", "OUTPUT",
+    "SET",
 ];
 
 /// Intrinsic functions usable inside COMPUTE expressions.
@@ -182,6 +183,7 @@ impl Parser {
             data.push(DataItem {
                     occurs: Vec::new(),
                     odo: None,
+                    redefines: None,
                 name: rec_name.clone(),
                 level: 1,
                 alnum: true, // records are flat byte buffers
@@ -468,6 +470,7 @@ impl Parser {
                     cond88: Some(spec),
                     occurs: Vec::new(),
                     odo: None,
+                    redefines: None,
                 });
                 continue;
             }
@@ -478,6 +481,29 @@ impl Parser {
             let mut have_pic = false;
             let mut occurs: Vec<i32> = Vec::new();
             let mut odo: Option<String> = None;
+
+            // REDEFINES <name> — this item overlays an earlier one. May
+            // appear before or after the PIC clause.
+            let mut redefines: Option<String> = None;
+            // USAGE [IS] INDEX — index items are plain numeric here.
+            if self.at_word("REDEFINES") {
+                self.eat();
+                redefines = Some(match self.eat() {
+                    Tok::Word(w) => w,
+                    t => return Err(self.perr(
+                        format!("expected item name after REDEFINES, found {:?}", t))),
+                });
+            }
+            if self.at_word("USAGE") {
+                self.eat();
+                if self.at_word("IS") {
+                    self.eat();
+                }
+                match self.eat() {
+                    Tok::Word(_) => {} // INDEX / BINARY / ... accepted, ignored
+                    t => return Err(self.perr(format!("bad USAGE clause, found {:?}", t))),
+                }
+            }
 
             if self.at_word("PIC") || self.at_word("PICTURE") {
                 self.eat();
@@ -495,7 +521,8 @@ impl Parser {
                     let brk = match self.peek() {
                         Tok::Dot | Tok::Eof => true,
                         Tok::Word(w) =>
-                            matches!(w.as_str(), "VALUE" | "VALUES" | "PIC" | "PICTURE" | "IS" | "OCCURS"),
+                            matches!(w.as_str(), "VALUE" | "VALUES" | "PIC" | "PICTURE" | "IS" | "OCCURS"
+                                | "USAGE" | "REDEFINES"),
                         _ => false,
                     };
                     if brk {
@@ -625,6 +652,26 @@ impl Parser {
                 ));
             }
 
+            // tolerant second chance: REDEFINES / USAGE written after OCCURS
+            if redefines.is_none() && self.at_word("REDEFINES") {
+                self.eat();
+                redefines = Some(match self.eat() {
+                    Tok::Word(w) => w,
+                    t => return Err(self.perr(
+                        format!("expected item name after REDEFINES, found {:?}", t))),
+                });
+            }
+            if self.at_word("USAGE") {
+                self.eat();
+                if self.at_word("IS") {
+                    self.eat();
+                }
+                match self.eat() {
+                    Tok::Word(_) => {}
+                    t => return Err(self.perr(format!("bad USAGE clause, found {:?}", t))),
+                }
+            }
+
             // defaults when PIC omitted
             if !have_pic {
                 match &value {
@@ -633,7 +680,7 @@ impl Parser {
                 }
             }
             let len = if alnum { int_digits } else { int_digits + dec_digits };
-            items.push(DataItem { name, level, alnum, int_digits, dec_digits, len, value, cond88: None, occurs, odo });
+            items.push(DataItem { name, level, alnum, int_digits, dec_digits, len, value, cond88: None, occurs, odo, redefines });
             self.eat_dot();
         }
         Ok(items)
@@ -725,6 +772,7 @@ impl Parser {
             "WRITE" => self.stmt_write(),
             "READ" => self.stmt_read(),
             "CLOSE" => self.stmt_close(),
+            "SET" => self.stmt_set(),
             _ => Err(self.perr(format!("unknown statement '{}'", w))),
         }
     }
@@ -1031,10 +1079,72 @@ impl Parser {
         let (operands, target) = self.arithmetic_operands(&end)?;
         if end == "GIVING" {
             // bare form: target is the GIVING destination, seeds from zero
-            return Ok(Stmt::Add { operands, base: None, into: target });
+            let rounded = self.eat_rounded();
+            return Ok(Stmt::Add { operands, base: None, into: target, rounded });
         }
         let into = self.eat_giving_target()?.unwrap_or_else(|| target.clone());
-        Ok(Stmt::Add { operands, base: Some(target), into })
+        let rounded = self.eat_rounded();
+        Ok(Stmt::Add { operands, base: Some(target), into, rounded })
+    }
+
+    /// Consume a trailing ROUNDED clause (COBOL rounds the result to the
+    /// decimal places of the receiving field).
+    fn eat_rounded(&mut self) -> bool {
+        if self.at_word("ROUNDED") {
+            self.eat();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// SET <idx> TO <item> | SET <idx> UP BY <item> | SET <idx> DOWN BY <item>
+    /// Desugars to MOVE / ADD / SUBTRACT on the (numeric) index variable.
+    fn stmt_set(&mut self) -> Result<Stmt, String> {
+        self.eat(); // SET
+        let var = match self.eat() {
+            Tok::Word(w) => w,
+            t => return Err(self.perr(format!("expected index name after SET, found {:?}", t))),
+        };
+        if self.at_word("UP") || self.at_word("DOWN") {
+            let up = self.at_word("UP");
+            self.eat();
+            self.eat_word("BY")?;
+            let n = match self.item()? {
+                Item::Num(v) => Operand::Num(v),
+                Item::Var(v) => Operand::Var(v),
+                other => {
+                    return Err(self.perr(format!(
+                        "SET UP/DOWN BY requires a numeric operand, found {:?}", other)))
+                }
+            };
+            Ok(if up {
+                Stmt::Add {
+                    operands: vec![n],
+                    base: Some(var.clone()),
+                    into: var,
+                    rounded: false,
+                }
+            } else {
+                Stmt::Subtract {
+                    operands: vec![n],
+                    base: Some(var.clone()),
+                    into: var,
+                    rounded: false,
+                }
+            })
+        } else {
+            self.eat_word("TO")?;
+            let src = self.item()?;
+            match src {
+                Item::Num(_) | Item::Var(_) => Ok(Stmt::Move { src, dst: var, sub: None }),
+                Item::Str(s) => Err(self.perr(format!(
+                    "SET target '{}' is numeric; string literal {:?} is not valid",
+                    var, s))),
+                Item::Sub(..) => Err(self.perr(
+                    "SET TO requires a literal or variable, not a subscripted item".into())),
+            }
+        }
     }
 
     fn stmt_subtract(&mut self) -> Result<Stmt, String> {
@@ -1044,10 +1154,12 @@ impl Parser {
         let end = self.scan_arith_end(&["FROM", "TO", "GIVING"]);
         let (operands, target) = self.arithmetic_operands(&end)?;
         if end == "GIVING" {
-            return Ok(Stmt::Subtract { operands, base: None, into: target });
+            let rounded = self.eat_rounded();
+            return Ok(Stmt::Subtract { operands, base: None, into: target, rounded });
         }
         let into = self.eat_giving_target()?.unwrap_or_else(|| target.clone());
-        Ok(Stmt::Subtract { operands, base: Some(target), into })
+        let rounded = self.eat_rounded();
+        Ok(Stmt::Subtract { operands, base: Some(target), into, rounded })
     }
 
     fn stmt_compute(&mut self) -> Result<Stmt, String> {
@@ -1087,7 +1199,8 @@ impl Parser {
             }
         }
         let expr = self.expr()?;
-        Ok(Stmt::Compute { var, sub, expr })
+        let rounded = self.eat_rounded();
+        Ok(Stmt::Compute { var, sub, expr, rounded })
     }
 
     fn expr(&mut self) -> Result<Expr, String> {
@@ -1337,7 +1450,8 @@ impl Parser {
         } else {
             None
         };
-        Ok(Stmt::Multiply { a, b, by, giving })
+        let rounded = self.eat_rounded();
+        Ok(Stmt::Multiply { a, b, by, giving, rounded })
     }
 
     fn stmt_divide(&mut self) -> Result<Stmt, String> {
@@ -1359,7 +1473,8 @@ impl Parser {
         } else {
             None
         };
-        Ok(Stmt::Divide { a, b, by, giving })
+        let rounded = self.eat_rounded();
+        Ok(Stmt::Divide { a, b, by, giving, rounded })
     }
 
     fn stmt_evaluate(&mut self) -> Result<Stmt, String> {
