@@ -1,0 +1,6 @@
+83: pub struct Compiled {
+84:     pub ins: Vec<Ins>,
+85:     pub strs: Vec<String>,
+86:     pub vars: Vec<VarDecl>,
+87:     pub cond88: Vec<Cond88Def>,
+88: }

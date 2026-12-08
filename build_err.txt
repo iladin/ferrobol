@@ -1,0 +1,104 @@
+   Compiling cobolc v0.1.0 (C:\Users\iladi\.unsloth\studio\sandbox\__LOCALID_ZTV1Pkc\cobolc)
+warning: unused variable: `linkage`
+   --> src\native.rs:212:40
+    |
+212 |     fn build_fn(&mut self, name: &str, linkage: Linkage, sig: &Signature,
+    |                                        ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_linkage`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `pos`
+   --> src\native.rs:796:21
+    |
+796 |                 let pos = cx.call("rt_find", &[src, slen, sptr, cx.c(1), cx.c(0)]).unwrap();
+    |                     ^^^ help: if this is intentional, prefix it with an underscore: `_pos`
+
+warning: variable does not need to be mutable
+    --> src\native.rs:1092:17
+     |
+1092 |             let mut gnames: Vec<&'static str> =
+     |                 ----^^^^^^
+     |                 |
+     |                 help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> src\native.rs:1348:21
+     |
+1348 |                 let mut frels2: Vec<(&str, FuncId)> =
+     |                     ----^^^^^^
+     |                     |
+     |                     help: remove this `mut`
+
+warning: unused variable: `fid`
+    --> src\native.rs:1089:28
+     |
+1089 |         for (k, &(ins_idx, fid)) in sites.iter().enumerate() {
+     |                            ^^^ help: if this is intentional, prefix it with an underscore: `_fid`
+
+warning: unused variable: `dst`
+    --> src\native.rs:1104:25
+     |
+1104 |                     let dst = *dst;
+     |                         ^^^ help: if this is intentional, prefix it with an underscore: `_dst`
+
+warning: value assigned to `is_test` is never read
+   --> src\parser.rs:821:35
+    |
+821 |                 let mut is_test = false;
+    |                                   ^^^^^ this value is reassigned later and never used
+...
+835 |                         is_test = true;
+    |                         -------------- `is_test` is overwritten here before the previous value is read
+    |
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `by` is never read
+  --> src\ast.rs:30:40
+   |
+30 |     Multiply { a: Operand, b: Operand, by: bool, giving: Option<String> },
+   |     -------- field in this variant     ^^
+   |
+   = note: `Stmt` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `level` is never read
+   --> src\ast.rs:125:9
+    |
+123 | pub struct DataItem {
+    |            -------- field in this struct
+124 |     pub name: String,
+125 |     pub level: u8,
+    |         ^^^^^
+    |
+    = note: `DataItem` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: fields `pt` and `g` are never read
+  --> src\native.rs:87:5
+   |
+85 | struct Cx<'a> {
+   |        -- fields in this struct
+86 |     fb: RefCell<FunctionBuilder<'a>>,
+87 |     pt: ir::Type,
+   |     ^^
+88 |     g: HashMap<&'static str, ir::GlobalValue>,
+   |     ^
+
+warning: methods `pt`, `c32`, and `top` are never used
+   --> src\native.rs:108:8
+    |
+100 | impl<'a> Cx<'a> {
+    | --------------- methods in this implementation
+...
+108 |     fn pt(&self) -> ir::Type { self.pt }
+    |        ^^
+109 |     fn c(&self, n: i64) -> ir::Value { self.fb.borrow_mut().ins().iconst(I64, n) }
+110 |     fn c32(&self, n: i32) -> ir::Value { self.fb.borrow_mut().ins().iconst(I32, n as i64) }
+    |        ^^^
+...
+181 |     fn top(&self) -> ir::Value {
+    |        ^^^
+
+warning: `cobolc` (bin "cobolc") generated 11 warnings (run `cargo fix --bin "cobolc" -p cobolc` to apply 6 suggestions)
+    Finished `release` profile [optimized] target(s) in 3.14s

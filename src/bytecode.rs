@@ -1,0 +1,1035 @@
+use std::collections::HashMap;
+
+use crate::ast::*;
+
+// ============================== Bytecode ==============================
+
+#[derive(Debug, Clone)]
+pub enum Ins {
+    PushNum(i64),      // scaled by 100
+    PushStr(usize),    // string constant pool index
+    LoadVar(usize),
+    StoreVar(usize),
+    LoadVarS(usize, usize),  // (base var id, count): subscripted load, 1-based
+    StoreVarS(usize, usize), // (base var id, count): subscripted store
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Cmp(CmpOp),        // pop two, push Num(1)/Num(0)
+    Jmp(usize),
+    JmpT(usize),       // jump if popped != 0
+    JmpF(usize),       // jump if popped == 0
+    /// Pop two Num(0/1) values, push their logical AND / OR as Num(0/1).
+    LAnd,
+    LOr,
+    /// Intrinsic functions (COMPUTE expressions)
+    FnLen,
+    FnInt,
+    FnMax,
+    FnMin,
+    Call(usize),       // paragraph call
+    Ret,               // return if called, else fall through
+    DisplayVar(usize),
+    DisplayStr(usize),
+    DisplayNum(i64),
+    Newline,
+    Halt,
+    Cond88(usize),    // index into Compiled::cond88; pushes Num(1)/Num(0)
+    StrCat { parts: Vec<StrPartDesc>, dst: usize },
+    StrSplit {
+        src: StrSrc,
+        default_delim: StrDelim,
+        dests: Vec<(usize, Option<StrDelim>)>,
+        tally: Option<usize>,
+    },
+    // mode: 0 = ALL, 1 = LEADING, 2 = TRAILING
+    InspectCount { v: usize, tally: usize, mode: u8, target: StrSrc },
+    InspectReplace { v: usize, mode: u8, from: StrSrc, to: StrSrc },
+    // ---- file I/O ----
+    // `st` is the variable slot of the FD's `STATUS IS` area, or NO_STATUS
+    // when the FD declared none. Runtimes store a two-char code there:
+    // "00" ok, "10" end of file, "35" file not found, "30" other I/O error.
+    /// Open file whose name lives at strs index `name`; handle stored in
+    /// the runtime's file table slot `fidx`. mode: 0 = input, 1 = output.
+    OpenFile { name: usize, fidx: usize, mode: u8, st: usize },
+    /// Write the `len` bytes of record variable `rec` to file slot `fidx`.
+    WriteRec { fidx: usize, rec: usize, len: usize, st: usize },
+    /// Read up to `len` bytes into record variable `rec` from file slot
+    /// `fidx`. Pushes Num(1) on success, Num(0) at end-of-file.
+    ReadRec { fidx: usize, rec: usize, len: usize, st: usize },
+    CloseFile { fidx: usize },
+}
+
+/// Sentinel for "this FD has no STATUS area".
+pub const NO_STATUS: usize = usize::MAX;
+
+/// A STRING/UNSTRING/INSPECT source: a variable or a literal (strs pool index).
+#[derive(Debug, Clone)]
+pub enum StrSrc {
+    Var(usize),
+    Lit(usize),
+}
+
+/// A delimiter: SIZE (whole field), SPACE (up to first space), or a literal.
+#[derive(Debug, Clone)]
+pub enum StrDelim {
+    Size,
+    Space,
+    Lit(usize), // strs pool index
+}
+
+#[derive(Debug, Clone)]
+pub struct StrPartDesc {
+    pub src: StrSrc,
+    pub delim: Option<StrDelim>,
+}
+
+/// Definition of an 88-level condition name.
+#[derive(Debug, Clone)]
+pub struct Cond88Def {
+    pub parent: usize,          // variable index of the parent field
+    pub any: bool,              // VALUE ANY -> always true
+    pub lo: i64,                // numeric lower bound (scaled)
+    pub hi: i64,                // numeric upper bound (scaled)
+    pub sval: Option<usize>,    // string equality value (strs pool index)
+}
+
+#[derive(Debug, Clone)]
+pub struct VarDecl {
+    pub name: String,
+    pub alnum: bool,
+    pub int_digits: i32,
+    pub dec_digits: i32,
+    pub len: i32,
+    pub init: Option<Item>,
+}
+
+#[derive(Debug)]
+pub struct Compiled {
+    pub ins: Vec<Ins>,
+    pub strs: Vec<String>,
+    pub vars: Vec<VarDecl>,
+    pub cond88: Vec<Cond88Def>,
+}
+
+#[derive(Debug, Clone)]
+enum Target { Label(usize), Para(String) }
+
+struct CG {
+    pub strs: Vec<String>,
+    var_index: HashMap<String, usize>,
+    groups: HashMap<String, (usize, usize)>, // OCCURS name -> (base var id, count)
+    cond_index: HashMap<String, usize>,
+    cond88_defs: Vec<Cond88Def>,
+    var_decls: Vec<VarDecl>,
+    para_map: HashMap<String, usize>,
+    file_index: HashMap<String, usize>,  // FD name -> file table slot
+    rec_file: HashMap<String, usize>,    // record name -> owning file slot
+    file_status: HashMap<usize, usize>,  // file slot -> STATUS area var slot
+    // current paragraph being generated
+    pub ins: Vec<Ins>,
+    fixups: Vec<(usize, Target)>,          // (local ins index, target)
+    label_defs: HashMap<usize, (usize, usize)>, // label -> (para idx, local pos)
+    cur_par: usize,
+    next_label: usize,
+    // completed paragraphs: (ins, fixups)
+    done: Vec<(Vec<Ins>, Vec<(usize, usize, Target)>)>, // fixup: (par, local, target)
+}
+
+impl CG {
+    fn emit(&mut self, i: Ins) {
+        self.ins.push(i);
+    }
+    fn here(&self) -> usize {
+        self.ins.len()
+    }
+    fn new_label(&mut self) -> usize {
+        let l = self.next_label;
+        self.next_label += 1;
+        self.label_defs.insert(l, (self.cur_par, self.here()));
+        l
+    }
+    fn jmp(&mut self, t: Target) {
+        let idx = self.here();
+        self.emit(Ins::Jmp(0));
+        self.fixups.push((idx, t));
+    }
+    fn jmp_op(&mut self, op: impl Fn(usize) -> Ins, t: Target) {
+        let idx = self.here();
+        self.emit(op(0));
+        self.fixups.push((idx, t));
+    }
+
+    fn var_id(&self, name: &str) -> Result<usize, String> {
+        self.var_index
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("undefined data item '{}'", name))
+    }
+
+    /// Seed for ADD/SUBTRACT chains: the TO/FROM variable, or zero for
+    /// the bare GIVING form (`ADD a b GIVING c` => c = a + b).
+    fn gen_arith_seed(&mut self, base: &Option<String>) -> Result<(), String> {
+        match base {
+            Some(b) => {
+                let bd = self.var_id(b)?;
+                self.emit(Ins::LoadVar(bd));
+            }
+            None => self.emit(Ins::PushNum(0)),
+        }
+        Ok(())
+    }
+
+    fn push_item(&mut self, it: &Item) -> Result<(), String> {
+        match it {
+            // Item::Num is already scaled by 100
+            Item::Num(n) => self.emit(Ins::PushNum(*n)),
+            Item::Str(s) => {
+                let idx = self.strs.len();
+                self.strs.push(s.clone());
+                self.emit(Ins::PushStr(idx));
+            }
+            Item::Var(v) => {
+                let id = self.var_id(v)?;
+                self.emit(Ins::LoadVar(id));
+            }
+        }
+        Ok(())
+    }
+
+    fn gen_expr(&mut self, e: &Expr) -> Result<(), String> {
+        match e {
+            // Expr::Num is already scaled by 100
+            Expr::Num(n) => {
+                self.emit(Ins::PushNum(*n));
+            }
+            Expr::Subscript { name, index } => {
+                let (base, count) = *self
+                    .groups
+                    .get(name.as_str())
+                    .ok_or_else(|| format!("'{}' is not an OCCURS table", name))?;
+                self.gen_expr(index)?;
+                self.emit(Ins::LoadVarS(base, count));
+            }
+            Expr::Var(v) => {
+                let id = self.var_id(v)?;
+                self.emit(Ins::LoadVar(id));
+            }
+            Expr::Call { name, args } => {
+                match name.as_str() {
+                    "LENGTH" | "INTEGER" => {
+                        if args.len() != 1 {
+                            return Err(format!("{} takes exactly 1 argument", name));
+                        }
+                        self.gen_expr(&args[0])?;
+                        self.emit(if name == "LENGTH" { Ins::FnLen } else { Ins::FnInt });
+                    }
+                    "SUM" | "MEAN" | "MAX" | "MIN" => {
+                        if args.len() < 2 {
+                            return Err(format!("{} takes at least 2 arguments", name));
+                        }
+                        self.gen_expr(&args[0])?;
+                        for a in &args[1..] {
+                            self.gen_expr(a)?;
+                            match name.as_str() {
+                                "MAX" => self.emit(Ins::FnMax),
+                                "MIN" => self.emit(Ins::FnMin),
+                                _ => self.emit(Ins::Add),
+                            }
+                        }
+                        if name == "MEAN" {
+                            // (sum * 100) / (n * 100) = sum / n, scaled
+                            self.emit(Ins::PushNum((args.len() as i64) * 100));
+                            self.emit(Ins::Div);
+                        }
+                    }
+                    _ => return Err(format!("unknown function '{}'", name)),
+                }
+            }
+            Expr::Bin { op, lhs, rhs } => {
+                self.gen_expr(lhs)?;
+                self.gen_expr(rhs)?;
+                match op {
+                    '+' => self.emit(Ins::Add),
+                    '-' => self.emit(Ins::Sub),
+                    '*' => self.emit(Ins::Mul),
+                    '/' => self.emit(Ins::Div),
+                    _ => return Err(format!("bad operator {}", op)),
+                };
+            }
+        }
+        Ok(())
+    }
+
+    fn gen_cond(&mut self, c: &Cond) -> Result<(), String> {
+        match c {
+            Cond::Cmp { lhs, op, rhs } => {
+                self.push_item(lhs)?;
+                self.push_item(rhs)?;
+                self.emit(Ins::Cmp(*op));
+            }
+            Cond::Test { item, not } => self.gen_test(item, *not)?,
+            // Negate the 0/1 result: (inner == 0)
+            Cond::Not(c) => {
+                self.gen_cond(c)?;
+                self.emit(Ins::PushNum(0));
+                self.emit(Ins::Cmp(CmpOp::Eq));
+            }
+            // Both sides are evaluated and combined with a logic op. COBOL
+            // conditions here are side-effect-free comparisons/truth tests,
+            // so short-circuiting would only be an optimization; evaluating
+            // both keeps the value stack depth uniform on every path, which
+            // the native backend's linear stack model requires.
+            Cond::And(a, b) => {
+                self.gen_cond(a)?;
+                self.gen_cond(b)?;
+                self.emit(Ins::LAnd);
+            }
+            Cond::Or(a, b) => {
+                self.gen_cond(a)?;
+                self.gen_cond(b)?;
+                self.emit(Ins::LOr);
+            }
+        }
+        Ok(())
+    }
+
+    /// Emit code that pushes Num(1)/Num(0) truthiness of `item`.
+    fn gen_test(&mut self, item: &Item, not: bool) -> Result<(), String> {
+        match item {
+            Item::Var(name) => {
+                let idx = self
+                    .cond_index
+                    .get(name)
+                    .copied()
+                    .ok_or_else(|| format!("'{}' is not a condition name", name))?;
+                self.emit(Ins::Cond88(idx));
+            }
+            Item::Num(n) => self.emit(Ins::PushNum(if *n != 0 { 1 } else { 0 })),
+            Item::Str(s) => {
+                self.emit(Ins::PushNum(if !s.trim_end().is_empty() { 1 } else { 0 }))
+            }
+        }
+        if not {
+            self.invert()?;
+        }
+        Ok(())
+    }
+
+    /// NOT the flag on top of the stack: NOT x  <=>  x == 0
+    fn invert(&mut self) -> Result<(), String> {
+        self.emit(Ins::PushNum(0));
+        self.emit(Ins::Cmp(CmpOp::Eq));
+        Ok(())
+    }
+
+    fn push_operand(&mut self, op: &Operand) -> Result<(), String> {
+        match op {
+            // Operand::Num is already scaled by 100
+            Operand::Num(n) => self.emit(Ins::PushNum(*n)),
+            Operand::Var(v) => {
+                let id = self.var_id(v)?;
+                self.emit(Ins::LoadVar(id));
+            }
+        }
+        Ok(())
+    }
+
+    fn str_src(&mut self, it: &Item) -> Result<StrSrc, String> {
+        match it {
+            Item::Var(v) => Ok(StrSrc::Var(self.var_id(v)?)),
+            Item::Str(s) => {
+                let idx = self.strs.len();
+                self.strs.push(s.clone());
+                Ok(StrSrc::Lit(idx))
+            }
+            Item::Num(_) => Err("STRING/UNSTRING source must be alphanumeric".into()),
+        }
+    }
+
+    fn delim_desc(&mut self, d: &Option<Delim>) -> Result<StrDelim, String> {
+        match d {
+            None | Some(Delim::Size) => Ok(StrDelim::Size),
+            Some(Delim::Space) => Ok(StrDelim::Space),
+            Some(Delim::Lit(s)) => {
+                let idx = self.strs.len();
+                self.strs.push(s.clone());
+                Ok(StrDelim::Lit(idx))
+            }
+        }
+    }
+
+    fn gen_stmts(&mut self, stmts: &[Stmt]) -> Result<(), String> {
+        for s in stmts {
+            self.gen_stmt(s)?;
+        }
+        Ok(())
+    }
+
+    fn add_hidden_var(&mut self, decl: VarDecl) -> usize {
+        let id = self.var_decls.len();
+        self.var_index.insert(decl.name.clone(), id);
+        self.var_decls.push(decl);
+        id
+    }
+
+    fn gen_stmt(&mut self, s: &Stmt) -> Result<(), String> {
+        match s {
+            Stmt::GoBack | Stmt::StopRun => self.emit(Ins::Halt),
+
+            Stmt::Display(items) => {
+                for it in items {
+                    match it {
+                        Item::Num(n) => self.emit(Ins::DisplayNum(*n)),
+                        Item::Str(t) => {
+                            let idx = self.strs.len();
+                            self.strs.push(t.clone());
+                            self.emit(Ins::DisplayStr(idx));
+                        }
+                        Item::Var(v) => {
+                            let id = self.var_id(v)?;
+                            self.emit(Ins::DisplayVar(id));
+                        }
+                    }
+                }
+                self.emit(Ins::Newline);
+            }
+
+            Stmt::Move { src, dst } => {
+                self.push_item(src)?;
+                let d = self.var_id(dst)?;
+                self.emit(Ins::StoreVar(d));
+            }
+
+            Stmt::Add { operands, base, into } => {
+                self.gen_arith_seed(base)?;
+                for op in operands {
+                    self.push_operand(op)?;
+                    self.emit(Ins::Add);
+                }
+                let d = self.var_id(into)?;
+                self.emit(Ins::StoreVar(d));
+            }
+
+            Stmt::Subtract { operands, base, into } => {
+                self.gen_arith_seed(base)?;
+                for op in operands {
+                    self.push_operand(op)?;
+                    self.emit(Ins::Sub);
+                }
+                let d = self.var_id(into)?;
+                self.emit(Ins::StoreVar(d));
+            }
+
+            Stmt::Compute { var, sub, expr } => {
+                self.gen_expr(expr)?;
+                match sub {
+                    Some(idx) => {
+                        let (base, count) = *self
+                            .groups
+                            .get(var.as_str())
+                            .ok_or_else(|| format!("'{}' is not an OCCURS table", var))?;
+                        self.gen_expr(idx)?;
+                        self.emit(Ins::StoreVarS(base, count));
+                    }
+                    None => {
+                        let d = self.var_id(var)?;
+                        self.emit(Ins::StoreVar(d));
+                    }
+                }
+            }
+
+            Stmt::If { cond, then_body, else_body } => {
+                self.gen_cond(cond)?;
+                if else_body.is_empty() {
+                    // reserve a label id; register its position AFTER the then-body
+                    let lend = self.next_label;
+                    self.next_label += 1;
+                    self.jmp_op(Ins::JmpF, Target::Label(lend));
+                    self.gen_stmts(then_body)?;
+                    self.label_defs.insert(lend, (self.cur_par, self.here()));
+                } else {
+                    let lelse = self.new_label();
+                    let lend = self.new_label();
+                    self.jmp_op(Ins::JmpF, Target::Label(lelse));
+                    self.gen_stmts(then_body)?;
+                    self.jmp(Target::Label(lend));
+                    self.label_defs.insert(lelse, (self.cur_par, self.here()));
+                    self.gen_stmts(else_body)?;
+                    self.label_defs.insert(lend, (self.cur_par, self.here()));
+                }
+            }
+
+            Stmt::Continue | Stmt::Exit => {}
+
+            Stmt::Open { file, mode } => {
+                let fidx = *self.file_index.get(file.as_str()).ok_or_else(|| {
+                    format!("OPEN of '{}' which has no FD in FILE SECTION", file)
+                })?;
+                let sidx = self.strs.len();
+                self.strs.push(file.clone());
+                let st = *self.file_status.get(&fidx).unwrap_or(&NO_STATUS);
+                self.emit(Ins::OpenFile {
+                    name: sidx,
+                    fidx,
+                    mode: if matches!(mode, FileMode::Input) { 0 } else { 1 },
+                    st,
+                });
+            }
+
+            Stmt::Write { record } => {
+                let rec = self.var_id(record)?;
+                let fidx = *self.rec_file.get(record.as_str()).ok_or_else(|| {
+                    format!("WRITE '{}' is not a file record", record)
+                })?;
+                let len = self.var_decls[rec].len as usize;
+                let st = *self.file_status.get(&fidx).unwrap_or(&NO_STATUS);
+                self.emit(Ins::WriteRec { fidx, rec, len, st });
+            }
+
+            Stmt::Read { file, into, at_end } => {
+                let fidx = *self.file_index.get(file.as_str()).ok_or_else(|| {
+                    format!("READ of '{}' which has no FD in FILE SECTION", file)
+                })?;
+                let rec = self.var_id(into)?;
+                let len = self.var_decls[rec].len as usize;
+                let st = *self.file_status.get(&fidx).unwrap_or(&NO_STATUS);
+                self.emit(Ins::ReadRec { fidx, rec, len, st });
+                if at_end.is_empty() {
+                    // discard the success flag
+                    let lnext = self.new_label();
+                    self.jmp_op(Ins::JmpT, Target::Label(lnext));
+                } else {
+                    // ReadRec pushed 1 (ok) / 0 (EOF): jump OVER the AT END
+                    // body when the read succeeded
+                    let lend = self.next_label;
+                    self.next_label += 1;
+                    self.jmp_op(Ins::JmpT, Target::Label(lend));
+                    self.gen_stmts(at_end)?;
+                    self.label_defs.insert(lend, (self.cur_par, self.here()));
+                }
+            }
+
+            Stmt::Close { file } => {
+                let fidx = *self.file_index.get(file.as_str()).ok_or_else(|| {
+                    format!("CLOSE of '{}' which has no FD in FILE SECTION", file)
+                })?;
+                self.emit(Ins::CloseFile { fidx });
+            }
+
+            Stmt::Multiply { a, b, by: _, giving } => {
+                let target = match giving {
+                    Some(g) => self.var_id(g)?,
+                    None => match b {
+                        Operand::Var(v) => self.var_id(v)?,
+                        Operand::Num(_) => {
+                            return Err("MULTIPLY ... BY <literal> requires GIVING".into())
+                        }
+                    },
+                };
+                self.push_operand(a)?;
+                self.push_operand(b)?;
+                self.emit(Ins::Mul);
+                self.emit(Ins::StoreVar(target));
+            }
+
+            Stmt::Divide { a, b, by, giving } => {
+                // Div computes dividend / divisor (push dividend, then divisor).
+                // DIVIDE a BY b    -> a / b ; DIVIDE a INTO b -> b / a
+                let (target, dividend, divisor) = if *by {
+                    let tgt = match giving {
+                        Some(g) => self.var_id(g)?,
+                        None => match a {
+                            Operand::Var(v) => self.var_id(v)?,
+                            Operand::Num(_) => {
+                                return Err("DIVIDE ... BY <literal> requires GIVING".into())
+                            }
+                        },
+                    };
+                    (tgt, a, b)
+                } else {
+                    let tgt = match giving {
+                        Some(g) => self.var_id(g)?,
+                        None => match b {
+                            Operand::Var(v) => self.var_id(v)?,
+                            Operand::Num(_) => {
+                                return Err("DIVIDE ... INTO <literal> requires GIVING".into())
+                            }
+                        },
+                    };
+                    (tgt, b, a)
+                };
+                self.push_operand(dividend)?;
+                self.push_operand(divisor)?;
+                self.emit(Ins::Div);
+                self.emit(Ins::StoreVar(target));
+            }
+
+            Stmt::Evaluate { subject, whens, other } => {
+                let lend = self.new_label();
+                let mut when_labs: Vec<usize> = Vec::new();
+                for (w, _) in whens {
+                    let lw = self.new_label();
+                    when_labs.push(lw);
+                    match w {
+                        EvalWhen::Values { items } => {
+                            let sub = subject
+                                .as_ref()
+                                .ok_or("EVALUATE without subject: WHEN expects conditions")?;
+                            for it in items {
+                                self.push_item(sub)?;
+                                self.push_item(it)?;
+                                self.emit(Ins::Cmp(CmpOp::Eq));
+                                self.jmp_op(Ins::JmpT, Target::Label(lw));
+                            }
+                        }
+                        EvalWhen::Cond { pairs } => {
+                            if subject.is_some() {
+                                return Err("EVALUATE with subject: WHEN expects values".into());
+                            }
+                            for (not, lhs, op, rhs) in pairs {
+                                self.gen_cond(&Cond::Cmp {
+                                    lhs: lhs.clone(),
+                                    op: *op,
+                                    rhs: rhs.clone(),
+                                })?;
+                                if *not {
+                                    self.invert()?;
+                                }
+                                self.jmp_op(Ins::JmpT, Target::Label(lw));
+                            }
+                        }
+                        EvalWhen::Test { items } => {
+                            if subject.is_some() {
+                                return Err("EVALUATE with subject: WHEN expects values".into());
+                            }
+                            for (it, not) in items {
+                                self.gen_test(it, *not)?;
+                                self.jmp_op(Ins::JmpT, Target::Label(lw));
+                            }
+                        }
+                    }
+                }
+                // nothing matched: fall into OTHER (if any), then end
+                self.gen_stmts(other)?;
+                self.jmp(Target::Label(lend));
+                for (lw, (_, body)) in when_labs.iter().zip(whens.iter()) {
+                    self.label_defs.insert(*lw, (self.cur_par, self.here()));
+                    self.gen_stmts(body)?;
+                    self.jmp(Target::Label(lend));
+                }
+                self.label_defs.insert(lend, (self.cur_par, self.here()));
+            }
+
+            Stmt::StringConcat { parts, into } => {
+                let dst = self.var_id(into)?;
+                let mut desc_parts = Vec::new();
+                for p in parts {
+                    let ssrc = self.str_src(&p.src)?;
+                    let delim = self.delim_desc(&p.delim)?;
+                    desc_parts.push(StrPartDesc { src: ssrc, delim: Some(delim) });
+                }
+                self.emit(Ins::StrCat { parts: desc_parts, dst });
+            }
+
+            Stmt::Unstring { src, default_delim, dests, tally } => {
+                let ssrc = self.str_src(src)?;
+                let dflt = self.delim_desc(&default_delim)?;
+                let mut ddesc = Vec::new();
+                for (name, d) in dests {
+                    let vid = self.var_id(name)?;
+                    let dd = if let Some(delim) = d { Some(self.delim_desc(&Some(delim.clone()))?) } else { None };
+                    ddesc.push((vid, dd));
+                }
+                let t = match tally {
+                    Some(n) => Some(self.var_id(n)?),
+                    None => None,
+                };
+                self.emit(Ins::StrSplit { src: ssrc, default_delim: dflt, dests: ddesc, tally: t });
+            }
+
+            Stmt::Inspect { v, tally, replace } => {
+                let vid = self.var_id(v)?;
+                if let Some(f) = tally {
+                    let tid = self.var_id(&f.var)?;
+                    let target = match &f.target {
+                        InspectTarget::Lit(s) => {
+                            let idx = self.strs.len();
+                            self.strs.push(s.clone());
+                            StrSrc::Lit(idx)
+                        }
+                        InspectTarget::Spaces => {
+                            let idx = self.strs.len();
+                            self.strs.push(" ".to_string());
+                            StrSrc::Lit(idx)
+                        }
+                    };
+                    let mode = match f.mode {
+                        InspectMode::All => 0,
+                        InspectMode::Leading => 1,
+                        InspectMode::Trailing => 2,
+                    };
+                    self.emit(Ins::InspectCount { v: vid, tally: tid, mode, target });
+                }
+                if let Some(r) = replace {
+                    let from = {
+                        let idx = self.strs.len();
+                        self.strs.push(r.from.clone());
+                        StrSrc::Lit(idx)
+                    };
+                    let to = {
+                        let idx = self.strs.len();
+                        self.strs.push(r.to.clone());
+                        StrSrc::Lit(idx)
+                    };
+                    let mode = match r.mode {
+                        InspectMode::All => 0,
+                        InspectMode::Leading => 1,
+                        InspectMode::Trailing => 2,
+                    };
+                    self.emit(Ins::InspectReplace { v: vid, mode, from, to });
+                }
+            }
+
+            Stmt::GoTo(p) => self.jmp(Target::Para(p.clone())),
+
+            Stmt::PerformPara(p) => self.jmp_op(Ins::Call, Target::Para(p.clone())),
+
+            Stmt::PerformTimes { count, body } => {
+                let ctr = self.add_hidden_var(VarDecl {
+                    name: format!("__ctr{}", self.var_decls.len()),
+                    alnum: false,
+                    int_digits: 9,
+                    dec_digits: 0,
+                    len: 11,
+                    init: None,
+                });
+                self.emit(Ins::PushNum(0));
+                self.emit(Ins::StoreVar(ctr));
+                let lstart = self.new_label();
+                self.label_defs.insert(lstart, (self.cur_par, self.here()));
+                self.emit(Ins::LoadVar(ctr));
+                self.emit(Ins::PushNum(count * 100));
+                self.emit(Ins::Cmp(CmpOp::Lt));
+                let lend = self.new_label();
+                self.jmp_op(Ins::JmpF, Target::Label(lend));
+                self.gen_stmts(body)?;
+                self.emit(Ins::LoadVar(ctr));
+                self.emit(Ins::PushNum(100));
+                self.emit(Ins::Add);
+                self.emit(Ins::StoreVar(ctr));
+                self.jmp(Target::Label(lstart));
+                self.label_defs.insert(lend, (self.cur_par, self.here()));
+            }
+
+            Stmt::PerformUntil { cond, body } => {
+                let lstart = self.new_label();
+                self.label_defs.insert(lstart, (self.cur_par, self.here()));
+                self.gen_cond(cond)?;
+                let lend = self.new_label();
+                self.jmp_op(Ins::JmpT, Target::Label(lend));
+                self.gen_stmts(body)?;
+                self.jmp(Target::Label(lstart));
+                self.label_defs.insert(lend, (self.cur_par, self.here()));
+            }
+        }
+        Ok(())
+    }
+
+}
+
+
+// ============================== Codegen driver ==============================
+
+/// Try to fold `x op y` for two constant operands. Mirrors the exact
+/// semantics of the VM/native arithmetic (values scaled by 100).
+fn try_fold_num(x: i64, y: i64, op: &Ins) -> Option<i64> {
+    match op {
+        Ins::Add => x.checked_add(y),
+        Ins::Sub => x.checked_sub(y),
+        Ins::Mul => x.checked_mul(y).map(|p| p / 100),
+        // Div keeps its runtime divide-by-zero check: never fold y == 0
+        Ins::Div if y != 0 => x.checked_mul(100).map(|p| p / y),
+        _ => None,
+    }
+}
+
+/// Constant folding pass. Folds runs of constant operands with the
+/// arithmetic ops that combine them, cascading over whole chains of
+/// literal arithmetic (e.g. `2*3 + 4*5 - 10/2` becomes one constant).
+/// Jump/call targets are remapped because instructions are removed.
+fn fold_constants(ins: &mut Vec<Ins>) {
+    let snap = ins.clone();
+    let n = snap.len();
+    let mut map = vec![0usize; n]; // old index -> new index
+    let mut out: Vec<Ins> = Vec::with_capacity(n);
+    // Trailing run of pushed constants at the end of `out`: (old_pos, value).
+    // Reset whenever a non-constant instruction is emitted, so constants
+    // are never folded across intervening values.
+    let mut run: Vec<(usize, i64)> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let cur = &snap[i];
+        match cur {
+            Ins::PushNum(v) => {
+                map[i] = out.len();
+                out.push(Ins::PushNum(*v));
+                run.push((i, *v));
+            }
+            op if matches!(op, Ins::Add | Ins::Sub | Ins::Mul | Ins::Div)
+                && run.len() >= 2 =>
+            {
+                let (ypos, y) = run.pop().unwrap();
+                let x = run[run.len() - 1].1;
+                if let Some(v) = try_fold_num(x, y, op) {
+                    // The trailing two constants in `out` become one folded
+                    // constant at the position the first one occupied.
+                    out.truncate(out.len() - 2);
+                    let np = out.len();
+                    out.push(Ins::PushNum(v));
+                    let last = run.len() - 1;
+                    let xpos = run[last].0;
+                    run[last] = (i, v);
+                    map[xpos] = np;
+                    map[ypos] = np;
+                    map[i] = np;
+                } else {
+                    // not foldable (e.g. division by zero): emit the op,
+                    // preserving the runtime check, and break the run
+                    map[i] = out.len();
+                    out.push(op.clone());
+                    run.clear();
+                }
+            }
+            _ => {
+                map[i] = out.len();
+                out.push(snap[i].clone());
+                run.clear();
+            }
+        }
+        i += 1;
+    }
+    *ins = out;
+    // remap instruction-index operands (jumps and paragraph calls)
+    for j in ins.iter_mut() {
+        let t = match *j {
+            Ins::Jmp(t) | Ins::JmpT(t) | Ins::JmpF(t) | Ins::Call(t) => t,
+            _ => continue,
+        };
+        let nt = map.get(t).copied().unwrap_or(t);
+        match j {
+            Ins::Jmp(_) => *j = Ins::Jmp(nt),
+            Ins::JmpT(_) => *j = Ins::JmpT(nt),
+            Ins::JmpF(_) => *j = Ins::JmpF(nt),
+            Ins::Call(_) => *j = Ins::Call(nt),
+            _ => {}
+        }
+    }
+}
+
+pub fn compile(prog: &Program) -> Result<Compiled, String> {
+    let mut var_decls: Vec<VarDecl> = Vec::new();
+    let mut var_index: HashMap<String, usize> = HashMap::new();
+    let mut groups: HashMap<String, (usize, usize)> = HashMap::new();
+    for d in &prog.data {
+        if d.cond88.is_some() {
+            continue; // 88-level condition names are not variables
+        }
+        let n = if d.occurs > 1 { d.occurs as usize } else { 1 };
+        if n > 1 {
+            groups.insert(d.name.clone(), (var_decls.len(), n));
+        }
+        for k in 0..n {
+            if k == 0 {
+                var_index.insert(d.name.clone(), var_decls.len());
+            }
+            var_decls.push(VarDecl {
+                name: d.name.clone(),
+                alnum: d.alnum,
+                int_digits: d.int_digits,
+                dec_digits: d.dec_digits,
+                len: d.len,
+                init: if k == 0 { d.value.clone() } else { None },
+            });
+        }
+    }
+    let mut para_map: HashMap<String, usize> = HashMap::new();
+    for (i, (name, _)) in prog.paragraphs.iter().enumerate() {
+        para_map.insert(name.clone(), i);
+    }
+
+    let mut file_index: HashMap<String, usize> = HashMap::new();
+    let mut rec_file: HashMap<String, usize> = HashMap::new();
+    let mut file_status: HashMap<usize, usize> = HashMap::new();
+    for (i, f) in prog.files.iter().enumerate() {
+        file_index.insert(f.name.clone(), i);
+        rec_file.insert(f.record.clone(), i);
+        if let Some(sname) = &f.status {
+            let slot = *var_index.get(sname.as_str()).ok_or_else(|| {
+                format!("FILE STATUS '{}' of file '{}' is not a declared data item",
+                        sname, f.name)
+            })?;
+            file_status.insert(i, slot);
+        }
+    }
+
+    let mut cg = CG {
+        strs: Vec::new(),
+        var_index,
+        groups,
+        cond_index: HashMap::new(),
+        cond88_defs: Vec::new(),
+        var_decls,
+        para_map,
+        file_index,
+        rec_file,
+        file_status,
+        ins: Vec::new(),
+        fixups: Vec::new(),
+        label_defs: HashMap::new(),
+        cur_par: 0,
+        next_label: 0,
+        done: Vec::new(),
+    };
+
+    // resolve 88-level condition names: parent = nearest preceding non-88 item
+    let mut last_plain: Option<String> = None;
+    for d in &prog.data {
+        match &d.cond88 {
+            Some(spec) => {
+                let parent_name = last_plain.as_ref().ok_or_else(|| {
+                    format!("88-level '{}' has no parent data item", d.name)
+                })?;
+                let parent = cg.var_index.get(parent_name).copied().ok_or_else(|| {
+                    format!("88-level '{}' parent '{}' is not a variable", d.name, parent_name)
+                })?;
+                let (any, lo, hi, sval) = if spec.any {
+                    (true, 0, 0, None)
+                } else if let Some(s) = &spec.sval {
+                    let idx = cg.strs.len();
+                    cg.strs.push(s.clone());
+                    (false, 0, 0, Some(idx))
+                } else {
+                    (false, spec.lo.unwrap_or(0), spec.hi.unwrap_or(0), None)
+                };
+                cg.cond_index.insert(d.name.clone(), cg.cond88_defs.len());
+                cg.cond88_defs.push(Cond88Def { parent, any, lo, hi, sval });
+            }
+            None => last_plain = Some(d.name.clone()),
+        }
+    }
+
+    for (pi, (_, body)) in prog.paragraphs.iter().enumerate() {
+        cg.cur_par = pi;
+        cg.ins = Vec::new();
+        cg.fixups = Vec::new();
+        cg.gen_stmts(body)?;
+        cg.emit(Ins::Ret);
+        let fixups_with_par: Vec<(usize, usize, Target)> =
+            cg.fixups.iter().map(|(i, t)| (pi, *i, t.clone())).collect();
+        cg.done.push((std::mem::take(&mut cg.ins), fixups_with_par));
+    }
+
+    // layout
+    let mut ins: Vec<Ins> = Vec::new();
+    let mut bases = Vec::new();
+    for (para_ins, _) in &cg.done {
+        bases.push(ins.len());
+        ins.extend(para_ins.iter().cloned());
+    }
+
+    // resolve fixups
+    for (pi, local, target) in cg.done.iter().flat_map(|(_, f)| f.iter().cloned()) {
+        let abs = bases[pi] + local;
+        let tgt = match &target {
+            Target::Label(l) => match cg.label_defs.get(l) {
+                Some((lp, pos)) => bases[*lp] + *pos,
+                None => return Err(format!("internal: unresolved label {}", l)),
+            },
+            Target::Para(name) => match cg.para_map.get(name) {
+                Some(p) => bases[*p],
+                None => return Err(format!("undefined paragraph '{}'", name)),
+            },
+        };
+        ins[abs] = match &ins[abs] {
+            Ins::Jmp(_) => Ins::Jmp(tgt),
+            Ins::JmpT(_) => Ins::JmpT(tgt),
+            Ins::JmpF(_) => Ins::JmpF(tgt),
+            Ins::Call(_) => Ins::Call(tgt),
+            _ => return Err("internal: bad fixup slot".into()),
+        };
+    }
+
+    // optimization: constant folding (semantics-preserving)
+    fold_constants(&mut ins);
+
+    Ok(Compiled { ins, strs: cg.strs, vars: cg.var_decls, cond88: cg.cond88_defs })
+}
+
+// ============================== Disassembler ==============================
+
+pub fn disasm(comp: &Compiled) {
+    for (pc, ins) in comp.ins.iter().enumerate() {
+        print!("{:04}  ", pc);
+        match ins {
+            Ins::PushNum(n) => println!("PUSH {}", n),
+            Ins::PushStr(i) => println!("PUSHSTR {:?}", comp.strs[*i]),
+            Ins::LoadVar(i) => println!("LOAD {}", comp.vars[*i].name),
+            Ins::LoadVarS(b, c) => println!("LOADS {}[1..{}]", comp.vars[*b].name, c),
+            Ins::StoreVarS(b, c) => println!("STORS {}[1..{}]", comp.vars[*b].name, c),
+            Ins::StoreVar(i) => println!("STORE {}", comp.vars[*i].name),
+            Ins::Add => println!("ADD"),
+            Ins::Sub => println!("SUB"),
+            Ins::Mul => println!("MUL"),
+            Ins::Div => println!("DIV"),
+            Ins::Cmp(op) => println!("CMP {:?}", op),
+            Ins::Jmp(t) => println!("JMP {}", t),
+            Ins::JmpT(t) => println!("JMPT {}", t),
+            Ins::JmpF(t) => println!("JMPF {}", t),
+            Ins::LAnd => println!("LAND"),
+            Ins::LOr => println!("LOR"),
+            Ins::FnLen => println!("FNLEN"),
+            Ins::FnInt => println!("FNINT"),
+            Ins::FnMax => println!("FNMAX"),
+            Ins::FnMin => println!("FNMIN"),
+            Ins::Call(t) => println!("CALL {}", t),
+            Ins::Ret => println!("RET"),
+            Ins::DisplayVar(i) => println!("DISPV {}", comp.vars[*i].name),
+            Ins::DisplayStr(i) => println!("DISPS {:?}", comp.strs[*i]),
+            Ins::DisplayNum(n) => println!("DISPN {}", n),
+            Ins::Newline => println!("NL"),
+            Ins::Halt => println!("HALT"),
+            Ins::Cond88(i) => println!("COND88 #{} (parent {})", i, comp.cond88[*i].parent),
+            Ins::OpenFile { name, fidx, mode, st } => println!(
+                "OPENF {:?} slot={} mode={}{}",
+                comp.strs[*name], fidx, mode,
+                if *st != NO_STATUS { format!(" status={}", comp.vars[*st].name) } else { String::new() }),
+            Ins::WriteRec { fidx, rec, len, st } => println!(
+                "WRITER slot={} <- {} ({} bytes){}", fidx, comp.vars[*rec].name, len,
+                if *st != NO_STATUS { format!(" status={}", comp.vars[*st].name) } else { String::new() }),
+            Ins::ReadRec { fidx, rec, len, st } => println!(
+                "READR slot={} -> {} ({} bytes){}", fidx, comp.vars[*rec].name, len,
+                if *st != NO_STATUS { format!(" status={}", comp.vars[*st].name) } else { String::new() }),
+            Ins::CloseFile { fidx } => println!("CLOSEF slot={}", fidx),
+            Ins::StrCat { parts, dst } => {
+                println!("STRCAT -> {} ({} parts)", comp.vars[*dst].name, parts.len())
+            }
+            Ins::StrSplit { src, dests, tally, .. } => {
+                println!(
+                    "SPLIT -> {} dests, tally={:?}",
+                    dests.len(),
+                    tally.map(|t| comp.vars[t].name.clone())
+                );
+                let _ = src;
+            }
+            Ins::InspectCount { v, tally, mode, .. } => {
+                println!("INSPECT-COUNT {} mode={} tally={}", comp.vars[*v].name, mode, comp.vars[*tally].name)
+            }
+            Ins::InspectReplace { v, mode, .. } => {
+                println!("INSPECT-REPLACE {} mode={}", comp.vars[*v].name, mode)
+            }
+        }
+    }
+}
+

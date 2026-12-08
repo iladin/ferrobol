@@ -1,0 +1,626 @@
+use crate::ast::{CmpOp, Item};
+use crate::bytecode::{Compiled, Cond88Def, Ins, NO_STATUS, StrDelim, StrSrc, VarDecl};
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Read as _, Write as _};
+
+// ============================== Runtime ==============================
+
+#[derive(Debug, Clone)]
+pub enum Value {
+    Num(i64), // scaled by 100
+    Str(String),
+}
+
+pub struct VM<'a> {
+    comp: &'a Compiled,
+    stack: Vec<Value>,
+    callstack: Vec<usize>,
+    vars: Vec<Value>,
+    files: HashMap<usize, File>, // file-table slot -> open handle
+    pc: usize,
+}
+
+pub fn format_num(scaled: i64, dec_digits: i32, int_digits: i32) -> String {
+    let neg = scaled < 0;
+    let a = scaled.abs();
+    let ip = a / 100;
+    let fp = a % 100;
+    let mut s = String::new();
+    if neg {
+        s.push('-');
+    }
+    let ip_s = ip.to_string();
+    if (ip_s.len() as i32) < int_digits && int_digits > 0 {
+        s.push_str(&"0".repeat(int_digits as usize - ip_s.len()));
+    }
+    s.push_str(&ip_s);
+    if dec_digits > 0 {
+        s.push('.');
+        let fp_s = format!("{:0width$}", fp, width = dec_digits as usize);
+        s.push_str(&fp_s);
+    }
+    s
+}
+
+pub fn parse_number_str(s: &str) -> i64 {
+    // parse a decimal string into scaled-by-100 fixed point
+    let s = s.trim();
+    let (neg, s) = if let Some(rest) = s.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, s)
+    };
+    let (ip, fp) = match s.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (s, ""),
+    };
+    let ipn: i64 = ip.parse().unwrap_or(0);
+    let fpn: i64 = if fp.len() >= 2 {
+        fp[..2].parse().unwrap_or(0)
+    } else if fp.len() == 1 {
+        fp.parse().unwrap_or(0) * 10
+    } else {
+        0
+    };
+    let v = ipn * 100 + fpn;
+    if neg { -v } else { v }
+}
+
+pub fn trim_end(s: &str) -> &str {
+    s.trim_end()
+}
+
+impl<'a> VM<'a> {
+    pub fn new(comp: &'a Compiled) -> Self {
+        let mut vars = Vec::new();
+        for d in &comp.vars {
+            let v = if d.alnum {
+                Value::Str(" ".repeat(d.len.max(0) as usize))
+            } else {
+                Value::Num(0)
+            };
+            vars.push(v);
+        }
+        // apply VALUE clauses in declaration order
+        for (i, d) in comp.vars.iter().enumerate() {
+            if let Some(init) = &d.init {
+                let v = match init {
+                    // Item::Num is already scaled by 100
+                    Item::Num(n) => Value::Num(*n),
+                    Item::Str(s) => Value::Str(s.clone()),
+                    Item::Var(src) => {
+                        match comp.vars.iter().position(|x| x.name == *src) {
+                            Some(j) => vars[j].clone(),
+                            None => continue,
+                        }
+                    }
+                };
+                vars[i] = VM::convert(v, d);
+            }
+        }
+        VM { comp, stack: Vec::new(), callstack: Vec::new(), vars,
+             files: HashMap::new(), pc: 0 }
+    }
+
+    fn convert(v: Value, d: &VarDecl) -> Value {
+        if d.alnum {
+            let len = d.len.max(0) as usize;
+            let s = match v {
+                Value::Str(s) => s,
+                Value::Num(n) => format_num(n, d.dec_digits, d.int_digits),
+            };
+            let mut s = s.chars().take(len).collect::<String>();
+            while s.len() < len {
+                s.push(' ');
+            }
+            Value::Str(s)
+        } else {
+            match v {
+                Value::Num(_) => v,
+                Value::Str(s) => Value::Num(parse_number_str(&s)),
+            }
+        }
+    }
+
+    /// The character content of a string source (variables may hold numbers).
+    fn src_chars(&self, s: &StrSrc) -> Result<Vec<char>, String> {
+        match s {
+            StrSrc::Lit(i) => Ok(self.comp.strs[*i].chars().collect()),
+            StrSrc::Var(i) => {
+                let d = &self.comp.vars[*i];
+                match &self.vars[*i] {
+                    Value::Str(x) => Ok(x.chars().collect()),
+                    Value::Num(n) => Ok(format_num(*n, d.dec_digits, d.int_digits).chars().collect()),
+                }
+            }
+        }
+    }
+
+    /// Store a two-char I/O status code in an FD's STATUS area, if any.
+    fn set_status(&mut self, st: usize, code: &str) {
+        if st != NO_STATUS {
+            self.vars[st] = Value::Str(code.to_string());
+        }
+    }
+
+    fn cond88_flag(&self, d: &Cond88Def) -> Result<bool, String> {
+        if d.any {
+            return Ok(true);
+        }
+        let pv = &self.vars[d.parent];
+        if let Some(si) = d.sval {
+            let target = &self.comp.strs[si];
+            let got = match pv {
+                Value::Str(s) => s.trim_end().to_string(),
+                Value::Num(n) => {
+                    let vd = &self.comp.vars[d.parent];
+                    format_num(*n, vd.dec_digits, vd.int_digits)
+                }
+            };
+            Ok(got.trim_end() == target.trim_end())
+        } else {
+            match pv {
+                Value::Num(n) => Ok(*n >= d.lo && *n <= d.hi),
+                _ => Err("condition name applied to non-numeric field".into()),
+            }
+        }
+    }
+
+    fn vm_strcat(&mut self, parts: &[crate::bytecode::StrPartDesc], dst: usize) -> Result<(), String> {
+        let dlen = self.comp.vars[dst].len.max(0) as usize;
+        let mut out: Vec<char> = vec![' '; dlen];
+        let mut w = 0usize;
+        for p in parts {
+            let s = self.src_chars(&p.src)?;
+            let chunk: Vec<char> = match p.delim {
+                None | Some(StrDelim::Size) => s,
+                Some(StrDelim::Space) => match s.iter().position(|c| *c == ' ') {
+                    Some(i) => s[..i].to_vec(),
+                    None => s,
+                },
+                Some(StrDelim::Lit(li)) => {
+                    let needle: Vec<char> = self.comp.strs[li].chars().collect();
+                    match find_sub(&s, &needle) {
+                        Some(i) => s[..i].to_vec(),
+                        None => s,
+                    }
+                }
+            };
+            for ch in chunk {
+                if w >= dlen {
+                    break;
+                }
+                out[w] = ch;
+                w += 1;
+            }
+        }
+        self.vars[dst] = Value::Str(out.into_iter().collect());
+        Ok(())
+    }
+
+    fn vm_strsplit(
+        &mut self,
+        src: &StrSrc,
+        default_delim: &StrDelim,
+        dests: &[(usize, Option<StrDelim>)],
+        tally: Option<usize>,
+    ) -> Result<(), String> {
+        let chars = self.src_chars(src)?;
+        let n = chars.len();
+        let mut off = 0usize;
+        let mut count: i64 = 0;
+        for (dest, dspec) in dests {
+            if off >= n {
+                let dlen = self.comp.vars[*dest].len.max(0) as usize;
+                self.vars[*dest] = Value::Str(" ".repeat(dlen));
+                continue;
+            }
+            let d = dspec.as_ref().unwrap_or(default_delim);
+            let (seg, next): (std::ops::Range<usize>, usize) = match d {
+                StrDelim::Size => (off..n, n),
+                StrDelim::Space => match chars[off..].iter().position(|c| *c == ' ') {
+                    Some(i) => (off..off + i, off + i + 1),
+                    None => (off..n, n),
+                },
+                StrDelim::Lit(li) => {
+                    let needle: Vec<char> = self.comp.strs[*li].chars().collect();
+                    if needle.is_empty() {
+                        (off..n, n)
+                    } else {
+                        match find_sub(&chars[off..], &needle) {
+                            Some(i) => (off..off + i, off + i + needle.len()),
+                            None => (off..n, n),
+                        }
+                    }
+                }
+            };
+            let s: String = chars[seg].iter().collect();
+            self.vars[*dest] = VM::convert(Value::Str(s), &self.comp.vars[*dest]);
+            off = next;
+            count += 1;
+        }
+        if let Some(t) = tally {
+            self.vars[t] = Value::Num(count * 100);
+        }
+        Ok(())
+    }
+
+    fn vm_inspect_count(&mut self, v: usize, tally: usize, mode: u8, target: &StrSrc) -> Result<(), String> {
+        let chars = self.src_chars(target)?;
+        let hay = self.src_chars(&StrSrc::Var(v))?;
+        if chars.is_empty() {
+            self.vars[tally] = Value::Num(0);
+            return Ok(());
+        }
+        let n = hay.len();
+        let nl = chars.len();
+        let cnt: i64 = match mode {
+            0 => {
+                // ALL: non-overlapping occurrences across the field
+                let mut c = 0;
+                let mut i = 0;
+                while i + nl <= n {
+                    if hay[i..i + nl] == chars[..] {
+                        c += 1;
+                        i += nl;
+                    } else {
+                        i += 1;
+                    }
+                }
+                c
+            }
+            1 => {
+                // LEADING: consecutive occurrences from the front
+                let mut c = 0;
+                let mut i = 0;
+                while i + nl <= n && hay[i..i + nl] == chars[..] {
+                    c += 1;
+                    i += nl;
+                }
+                c
+            }
+            _ => {
+                // TRAILING: consecutive occurrences anchored at the end
+                let mut c = 0;
+                let mut e = n;
+                while e >= nl && hay[e - nl..e] == chars[..] {
+                    c += 1;
+                    e -= nl;
+                }
+                c
+            }
+        };
+        self.vars[tally] = Value::Num(cnt * 100);
+        Ok(())
+    }
+
+    fn vm_inspect_replace(&mut self, v: usize, mode: u8, from: &StrSrc, to: &StrSrc) -> Result<(), String> {
+        let f = self.src_chars(from)?;
+        let t = self.src_chars(to)?;
+        if f.is_empty() {
+            return Ok(());
+        }
+        let hay = self.src_chars(&StrSrc::Var(v))?;
+        let n = hay.len();
+        let fl = f.len();
+        let result: Vec<char> = match mode {
+            0 => {
+                let mut out = Vec::new();
+                let mut i = 0;
+                while i < n {
+                    if i + fl <= n && hay[i..i + fl] == f[..] {
+                        out.extend(t.iter().cloned());
+                        i += fl;
+                    } else {
+                        out.push(hay[i]);
+                        i += 1;
+                    }
+                }
+                out
+            }
+            1 => {
+                let mut out = Vec::new();
+                let mut i = 0;
+                while i + fl <= n && hay[i..i + fl] == f[..] {
+                    out.extend(t.iter().cloned());
+                    i += fl;
+                }
+                out.extend(hay[i..].iter().cloned());
+                out
+            }
+            _ => {
+                let mut e = n;
+                let mut c = 0;
+                while e >= fl && hay[e - fl..e] == f[..] {
+                    c += 1;
+                    e -= fl;
+                }
+                let mut out = hay[..e].to_vec();
+                for _ in 0..c {
+                    out.extend(t.iter().cloned());
+                }
+                out
+            }
+        };
+        self.vars[v] = VM::convert(Value::Str(result.into_iter().collect()), &self.comp.vars[v]);
+        Ok(())
+    }
+
+    pub fn run(&mut self) -> Result<(), String> {
+        loop {
+            if self.pc >= self.comp.ins.len() {
+                return Ok(());
+            }
+            let ins = self.comp.ins[self.pc].clone();
+            self.pc += 1;
+            match ins {
+                Ins::PushNum(n) => self.stack.push(Value::Num(n)),
+                Ins::PushStr(i) => self.stack.push(Value::Str(self.comp.strs[i].clone())),
+                Ins::LoadVar(i) => self.stack.push(self.vars[i].clone()),
+                Ins::StoreVar(i) => {
+                    let v = self.stack.pop().ok_or("stack underflow")?;
+                    self.vars[i] = VM::convert(v, &self.comp.vars[i]);
+                }
+                Ins::LoadVarS(base, count) => {
+                    let v = self.stack.pop().ok_or("stack underflow")?;
+                    let Value::Num(s) = v else {
+                        return Err("subscript must be numeric".into())
+                    };
+                    let sub = s / 100;
+                    if sub < 1 || sub > count as i64 {
+                        return Err(format!("subscript {} out of range 1..{}", sub, count));
+                    }
+                    self.stack.push(self.vars[base + (sub - 1) as usize].clone());
+                }
+                Ins::StoreVarS(base, count) => {
+                    // stack order: [value, index] — index pushed last, so pop it first
+                    let sv = self.stack.pop().ok_or("stack underflow")?;
+                    let v = self.stack.pop().ok_or("stack underflow")?;
+                    let Value::Num(s) = sv else {
+                        return Err("subscript must be numeric".into())
+                    };
+                    let sub = s / 100;
+                    if sub < 1 || sub > count as i64 {
+                        return Err(format!("subscript {} out of range 1..{}", sub, count));
+                    }
+                    let idx = base + (sub - 1) as usize;
+                    self.vars[idx] = VM::convert(v, &self.comp.vars[idx]);
+                }
+                Ins::Add | Ins::Sub | Ins::Mul | Ins::Div => {
+                    let b = self.stack.pop().ok_or("stack underflow")?;
+                    let a = self.stack.pop().ok_or("stack underflow")?;
+                    let (Value::Num(a), Value::Num(b)) = (a, b) else {
+                        return Err("type mismatch in arithmetic".into());
+                    };
+                    let r = match ins {
+                        Ins::Add => a + b,
+                        Ins::Sub => a - b,
+                        // both scaled by 100: product is scaled by 10000, rescale
+                        Ins::Mul => (a * b) / 100,
+                        _ => {
+                            if b == 0 {
+                                return Err("division by zero".into());
+                            }
+                            // both scaled by 100: result scaled by 100
+                            (a * 100) / b
+                        }
+                    };
+                    self.stack.push(Value::Num(r));
+                }
+                Ins::Cmp(op) => {
+                    let b = self.stack.pop().ok_or("stack underflow")?;
+                    let a = self.stack.pop().ok_or("stack underflow")?;
+                    let r = match (&a, &b) {
+                        (Value::Num(x), Value::Num(y)) => cmp_num(*x, *y, op),
+                        (Value::Str(x), Value::Str(y)) => cmp_str(trim_end(x), trim_end(y), op),
+                        _ => return Err("type mismatch in comparison".into()),
+                    };
+                    self.stack.push(Value::Num(if r { 1 } else { 0 }));
+                }
+                Ins::Jmp(t) => self.pc = t,
+                Ins::JmpT(t) => {
+                    let v = self.stack.pop().ok_or("stack underflow")?;
+                    if matches!(v, Value::Num(n) if n != 0) {
+                        self.pc = t;
+                    }
+                }
+                Ins::JmpF(t) => {
+                    let v = self.stack.pop().ok_or("stack underflow")?;
+                    if matches!(v, Value::Num(n) if n == 0) {
+                        self.pc = t;
+                    }
+                }
+                Ins::LAnd | Ins::LOr => {
+                    let is_and = matches!(ins, Ins::LAnd);
+                    let b = self.stack.pop().ok_or("stack underflow")?;
+                    let a = self.stack.pop().ok_or("stack underflow")?;
+                    let av = matches!(a, Value::Num(n) if n != 0);
+                    let bv = matches!(b, Value::Num(n) if n != 0);
+                    let r = if is_and { av && bv } else { av || bv };
+                    self.stack.push(Value::Num(if r { 1 } else { 0 }));
+                }
+                Ins::FnLen => {
+                    let v = self.stack.pop().ok_or("stack underflow")?;
+                    match v {
+                        Value::Str(s) => {
+                            // LENGTH is a numeric result: scale ×100
+                            self.stack.push(Value::Num(s.chars().count() as i64 * 100))
+                        }
+                        Value::Num(_) => {
+                            return Err("LENGTH requires an alphanumeric argument".into())
+                        }
+                    }
+                }
+                Ins::FnInt => {
+                    let v = self.stack.pop().ok_or("stack underflow")?;
+                    match v {
+                        // truncate toward zero, keep fixed-point scale
+                        Value::Num(a) => self.stack.push(Value::Num((a / 100) * 100)),
+                        Value::Str(_) => {
+                            return Err("INTEGER requires a numeric argument".into())
+                        }
+                    }
+                }
+                Ins::FnMax | Ins::FnMin => {
+                    let b = self.stack.pop().ok_or("stack underflow")?;
+                    let a = self.stack.pop().ok_or("stack underflow")?;
+                    let (Value::Num(a), Value::Num(b)) = (a, b) else {
+                        return Err("type mismatch in function".into());
+                    };
+                    let r = if matches!(ins, Ins::FnMax) { a.max(b) } else { a.min(b) };
+                    self.stack.push(Value::Num(r));
+                }
+                Ins::Call(t) => {
+                    self.callstack.push(self.pc);
+                    self.pc = t;
+                }
+                Ins::Ret => {
+                    match self.callstack.pop() {
+                        Some(r) => self.pc = r,
+                        None => {} // fall through to next paragraph
+                    }
+                }
+                Ins::DisplayVar(i) => {
+                    let d = &self.comp.vars[i];
+                    match &self.vars[i] {
+                        Value::Str(s) => print!("{}", trim_end(s)),
+                        Value::Num(n) => print!("{}", format_num(*n, d.dec_digits, d.int_digits)),
+                    }
+                }
+                Ins::DisplayStr(i) => print!("{}", self.comp.strs[i]),
+                Ins::DisplayNum(n) => {
+                    // n is scaled by 100; print cleanly
+                    if n % 100 == 0 {
+                        print!("{}", n / 100);
+                    } else {
+                        print!("{}.{:02}", n / 100, (n % 100).abs());
+                    }
+                }
+                Ins::Cond88(i) => {
+                    let f = self.cond88_flag(&self.comp.cond88[i])?;
+                    self.stack.push(Value::Num(if f { 1 } else { 0 }));
+                }
+                Ins::StrCat { parts, dst } => self.vm_strcat(&parts, dst)?,
+                Ins::StrSplit { src, default_delim, dests, tally } => {
+                    self.vm_strsplit(&src, &default_delim, &dests, tally)?
+                }
+                Ins::InspectCount { v, tally, mode, target } => {
+                    self.vm_inspect_count(v, tally, mode, &target)?
+                }
+                Ins::InspectReplace { v, mode, from, to } => {
+                    self.vm_inspect_replace(v, mode, &from, &to)?
+                }
+                Ins::Newline => println!(),
+                Ins::OpenFile { name, fidx, mode, st } => {
+                    let fname = self.comp.strs[name].clone();
+                    let r = if mode == 0 {
+                        OpenOptions::new().read(true).open(&fname)
+                    } else {
+                        OpenOptions::new().write(true).create(true).truncate(true).open(&fname)
+                    };
+                    match r {
+                        Ok(h) => {
+                            self.files.insert(fidx, h);
+                            self.set_status(st, "00");
+                        }
+                        Err(e) => {
+                            if st != NO_STATUS {
+                                // FILE STATUS requested: report "35" (not found)
+                                // and keep going instead of printing.
+                                self.set_status(st, "35");
+                            } else {
+                                eprintln!("{}: {}", fname, e);
+                            }
+                        }
+                    }
+                }
+                Ins::WriteRec { fidx, rec, len, st } => {
+                    if let Some(h) = self.files.get_mut(&fidx) {
+                        let mut buf = match &self.vars[rec] {
+                            Value::Str(s) => s.as_bytes().to_vec(),
+                            Value::Num(n) => format_num(*n, 0, 0).into_bytes(),
+                        };
+                        buf.resize(len, b' ');
+                        buf.truncate(len);
+                        match h.write_all(&buf) {
+                            Ok(()) => self.set_status(st, "00"),
+                            Err(e) => {
+                                if st != NO_STATUS { self.set_status(st, "30"); }
+                                else { eprintln!("write error: {}", e); }
+                            }
+                        }
+                    } else if st != NO_STATUS {
+                        self.set_status(st, "35");
+                    } else {
+                        eprintln!("write to unopened file slot {}", fidx);
+                    }
+                }
+                Ins::ReadRec { fidx, rec, len, st } => {
+                    let mut ok = false;
+                    if let Some(h) = self.files.get_mut(&fidx) {
+                        let mut buf = vec![0u8; len];
+                        match h.read(&mut buf) {
+                            Ok(0) => { self.set_status(st, "10"); } // end of file
+                            Ok(n) => {
+                                buf.truncate(n);
+                                buf.resize(len, b' ');
+                                self.vars[rec] =
+                                    Value::Str(String::from_utf8_lossy(&buf).into_owned());
+                                ok = true;
+                                self.set_status(st, "00");
+                            }
+                            Err(e) => {
+                                if st != NO_STATUS { self.set_status(st, "30"); }
+                                else { eprintln!("read error: {}", e); }
+                            }
+                        }
+                    } else if st != NO_STATUS {
+                        self.set_status(st, "35");
+                    }
+                    self.stack.push(Value::Num(if ok { 1 } else { 0 }));
+                }
+                Ins::CloseFile { fidx } => { self.files.remove(&fidx); }
+                Ins::Halt => return Ok(()),
+            }
+        }
+    }
+}
+
+pub fn cmp_num(a: i64, b: i64, op: CmpOp) -> bool {
+    match op {
+        CmpOp::Eq => a == b,
+        CmpOp::Ne => a != b,
+        CmpOp::Lt => a < b,
+        CmpOp::Le => a <= b,
+        CmpOp::Gt => a > b,
+        CmpOp::Ge => a >= b,
+    }
+}
+
+pub fn cmp_str(a: &str, b: &str, op: CmpOp) -> bool {
+    match op {
+        CmpOp::Eq => a == b,
+        CmpOp::Ne => a != b,
+        CmpOp::Lt => a < b,
+        CmpOp::Le => a <= b,
+        CmpOp::Gt => a > b,
+        CmpOp::Ge => a >= b,
+    }
+}
+
+
+/// Index of the first occurrence of `needle` in `hay`, or None.
+fn find_sub(hay: &[char], needle: &[char]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    for i in 0..=(hay.len() - needle.len()) {
+        if hay[i..i + needle.len()] == *needle {
+            return Some(i);
+        }
+    }
+    None
+}

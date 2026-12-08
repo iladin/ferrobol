@@ -1,0 +1,10 @@
+compiled FSTAT (4 data items, 1 paragraphs, 53 instructions)
+write-closed: 35
+open-out:    00
+write1:      00
+write2:      00
+open-in:     00
+rec1:        ALPHA12345
+rec2:        BETA
+eof-3:     10
+open-miss:   35

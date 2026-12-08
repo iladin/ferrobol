@@ -1,0 +1,4 @@
+compiled K88 (3 data items, 1 paragraphs, 13 instructions)
+native: k88.obj -> k88.exe
+A is mid
+A not tiny

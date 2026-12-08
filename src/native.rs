@@ -1,0 +1,2111 @@
+// native.rs — Cranelift native code backend for cobolc.
+//
+// Lowers the stack bytecode to x86-64 machine code via Cranelift, emits a
+// COFF object, links with rust-lld (GNU flavor) against the self-contained
+// kernel32 import library -> standalone .exe, no deps beyond kernel32.dll.
+//
+// All program state lives in static data objects (__vars, __strs, an output
+// buffer, a shadow call stack), so the machine stack sees only tiny frames.
+
+use cranelift_codegen::ir::{self, condcodes::IntCC, types::{self}, InstBuilder,
+                          AbiParam, Function, Signature, UserFuncName};
+use cranelift_codegen::ir::immediates::Offset32;
+use cranelift_codegen::{isa, settings, Context};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
+use cranelift_module::{default_libcall_names, DataDescription, DataId, FuncId, Linkage, Module};
+use cranelift_object::{ObjectBuilder, ObjectModule};
+use crate::ast::{CmpOp, Item};
+use crate::bytecode::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use target_lexicon::Triple;
+
+type Res<T> = Result<T, String>;
+
+const I64: ir::Type = types::I64;
+const I32: ir::Type = types::I32;
+const I8: ir::Type = types::I8;
+
+fn merr<E: std::fmt::Display>(e: E) -> String { e.to_string() }
+
+/// Layout of one data variable inside __vars.
+#[derive(Clone)]
+struct VarSlot { off: u32, len: usize, alnum: bool, dec: i32, int: i32 }
+
+/// Runtime helpers: (name, params, ret).
+const HELPERS: &[(&str, &[ir::Type], Option<ir::Type>)] = &[
+    ("rt_putc",         &[I64], None),
+    ("rt_flush",        &[], None),
+    ("rt_print_bytes",  &[I64, I64], None),
+    ("rt_print_trim",   &[I64, I64], None),
+    ("rt_print_int",    &[I64], None),
+    ("rt_print_scaled", &[I64], None),
+    ("rt_format_num",   &[I64, I64, I64, I64, I64], Some(I64)),
+    ("rt_parse_num",    &[I64, I64], Some(I64)),
+    ("rt_str_cmp",      &[I64, I64, I64, I64], Some(I64)),
+    ("rt_copy",         &[I64, I64, I64], None),
+    ("rt_pad",          &[I64, I64], None),
+    ("rt_find",         &[I64, I64, I64, I64, I64], Some(I64)),
+    ("rt_trim_len",     &[I64, I64], Some(I64)),
+    ("rt_cat_part",     &[I64, I64, I64, I64, I64, I64, I64, I64], Some(I64)),
+    ("rt_err",          &[I64, I64], None),
+];
+
+struct Nat {
+    module: ObjectModule,
+    ptrty: ir::Type,
+    vars: Vec<VarSlot>,
+    strs: Vec<(u32, usize)>,
+    d: HashMap<&'static str, DataId>,
+    fids: HashMap<String, FuncId>,
+    f_writefile: FuncId,
+    f_createfile: FuncId,
+    f_readfile: FuncId,
+    f_closehandle: FuncId,
+    f_getsh: FuncId,
+    f_exit: FuncId,
+    sites: Vec<(usize, FuncId)>,
+}
+
+/// Stack type tag for lowering the value stack.
+#[derive(Clone, Copy)]
+enum StTy { Num, Str(usize) }
+
+/// Per-destination block set for a StrSplit site.
+#[derive(Clone, Copy)]
+struct SBlocks {
+    jtop: ir::Block, jseg: ir::Block, jdisp: ir::Block, jsize: ir::Block,
+    jsp: ir::Block, jsp_f: ir::Block, jlit: ir::Block, jlit_f: ir::Block,
+    jlit2: ir::Block, jcopy: ir::Block, jpad: ir::Block, jnext: ir::Block,
+}
+
+/// A StrSplit destination, precomputed at emit time.
+struct SDest { off: i32, len: i64, dk: i64, lit: Option<usize> }
+
+/// Per-function lowering context: the builder plus resolved refs.
+struct Cx<'a> {
+    fb: RefCell<FunctionBuilder<'a>>,
+    /// Pre-computed `symbol_value` results, inserted in the entry block so
+    /// they dominate every block and `sym` stays a pure (&self) lookup.
+    syms: HashMap<&'static str, ir::Value>,
+    f: HashMap<String, ir::FuncRef>,
+    params: Vec<ir::Value>,
+    // value stack (variable slots reused across expressions)
+    vars: Vec<Variable>,
+    stack: Vec<(Variable, StTy)>,
+    blocks: Vec<ir::Block>,
+}
+
+impl<'a> Cx<'a> {
+    fn new(fb: RefCell<FunctionBuilder<'a>>,
+           syms: HashMap<&'static str, ir::Value>,
+           f: HashMap<String, ir::FuncRef>,
+           params: Vec<ir::Value>) -> Self {
+        Cx { fb, syms, f, params, vars: Vec::new(), stack: Vec::new(), blocks: Vec::new() }
+    }
+    fn c(&self, n: i64) -> ir::Value { self.fb.borrow_mut().ins().iconst(I64, n) }
+    fn c32(&self, n: i32) -> ir::Value { self.fb.borrow_mut().ins().iconst(I32, n as i64) }
+    fn ld(&self, addr: ir::Value, off: i32) -> ir::Value {
+        self.fb.borrow_mut().ins().load(I64, ir::MemFlagsData::new(), addr, Offset32::new(off))
+    }
+    fn st(&self, addr: ir::Value, off: i32, v: ir::Value) {
+        self.fb.borrow_mut().ins().store(ir::MemFlagsData::new(), v, addr, Offset32::new(off));
+    }
+    fn ldb(&self, addr: ir::Value) -> ir::Value {
+        let b = self.fb.borrow_mut().ins().load(I8, ir::MemFlagsData::new(), addr, Offset32::new(0));
+        self.fb.borrow_mut().ins().uextend(I64, b)
+    }
+    fn stb(&self, addr: ir::Value, v: ir::Value) {
+        let b = self.fb.borrow_mut().ins().ireduce(I8, v);
+        self.fb.borrow_mut().ins().store(ir::MemFlagsData::new(), b, addr, Offset32::new(0));
+    }
+    /// Store a two-char FILE STATUS code: c0 at `addr`, c1 at `addr + 1`.
+    fn st2(&self, addr: ir::Value, c0: u8, c1: u8) {
+        self.stb(addr, self.c(c0 as i64));
+        let a1 = self.iadd(addr, self.c(1));
+        self.stb(a1, self.c(c1 as i64));
+    }
+    fn sym(&self, name: &str) -> ir::Value { *self.syms.get(name).expect("global") }
+    fn blk(&self) -> ir::Block { self.fb.borrow_mut().create_block() }
+    fn at(&self, b: ir::Block) { self.fb.borrow_mut().switch_to_block(b); }
+    fn br(&self, b: ir::Block) { self.fb.borrow_mut().ins().jump(b, &[]); }
+    fn brif(&self, cond: ir::Value, t: ir::Block, f: ir::Block) {
+        self.fb.borrow_mut().ins().brif(cond, t, &[], f, &[]);
+    }
+    fn ret(&self) { self.fb.borrow_mut().ins().return_(&[]); }
+    fn retn(&self, v: ir::Value) { self.fb.borrow_mut().ins().return_(&[v]); }
+    fn iadd(&self, a: ir::Value, b: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().iadd(a, b) }
+    fn isub(&self, a: ir::Value, b: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().isub(a, b) }
+    fn imul(&self, a: ir::Value, b: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().imul(a, b) }
+    fn sdiv(&self, a: ir::Value, b: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().sdiv(a, b) }
+    fn srem(&self, a: ir::Value, b: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().srem(a, b) }
+    fn icmp(&self, cc: IntCC, a: ir::Value, b: ir::Value) -> ir::Value {
+        self.fb.borrow_mut().ins().icmp(cc, a, b)
+    }
+    fn sel(&self, c: ir::Value, x: ir::Value, y: ir::Value) -> ir::Value {
+        self.fb.borrow_mut().ins().select(c, x, y)
+    }
+    fn band(&self, a: ir::Value, b: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().band(a, b) }
+    fn bor(&self, a: ir::Value, b: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().bor(a, b) }
+    fn ireduce(&self, ty: ir::Type, v: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().ireduce(ty, v) }
+    fn var(&mut self) -> Variable { self.fb.borrow_mut().declare_var(I64) }
+    fn dvar(&self, v: Variable, val: ir::Value) { self.fb.borrow_mut().def_var(v, val); }
+    fn uvar(&self, v: Variable) -> ir::Value { self.fb.borrow_mut().use_var(v) }
+    /// Call a helper. Returns the result value if the helper returns one.
+    fn call(&self, name: &str, args: &[ir::Value]) -> Option<ir::Value> {
+        let fref = *self.f.get(name).expect("funcref");
+        let inst = self.fb.borrow_mut().ins().call(fref, args);
+        let ret = helper_ret(name);
+        if ret.is_some() {
+            let fb = self.fb.borrow();
+            Some(fb.inst_results(inst)[0])
+        } else {
+            None
+        }
+    }
+    fn param(&self, i: usize) -> ir::Value { self.params[i] }
+    fn push_num(&mut self, v: ir::Value) {
+        let d = self.stack.len();
+        if self.vars.len() <= d { self.vars.push(self.fb.borrow_mut().declare_var(I64)); }
+        let var = self.vars[d];
+        self.fb.borrow_mut().def_var(var, v);
+        self.stack.push((var, StTy::Num));
+    }
+    fn push_str(&mut self, addr: ir::Value, len: usize) {
+        let d = self.stack.len();
+        if self.vars.len() <= d { self.vars.push(self.fb.borrow_mut().declare_var(I64)); }
+        let var = self.vars[d];
+        self.fb.borrow_mut().def_var(var, addr);
+        self.stack.push((var, StTy::Str(len)));
+    }
+    fn pop(&mut self) -> (ir::Value, StTy) {
+        let (var, ty) = self.stack.pop().expect("stack underflow");
+        (self.fb.borrow_mut().use_var(var), ty)
+    }
+    /// Dispatch on a runtime value to one of the pre-created blocks
+    /// (jump table; used for the shadow-callstack `Ret`).
+    fn ret_dispatch(&mut self, saved: ir::Value, fallback: ir::Block) {
+        let mut sw = Switch::new();
+        for (i, &b) in self.blocks.iter().enumerate() {
+            sw.set_entry(i as u128, b);
+        }
+        sw.emit(&mut *self.fb.borrow_mut(), saved, fallback);
+    }
+}
+
+fn helper_ret(name: &str) -> Option<ir::Type> {
+    // Windows import return types (not in HELPERS).
+    match name {
+        "getsh" => return Some(I64),        // GetStdHandle -> HANDLE
+        "writefile" => return Some(I32),    // WriteFile -> BOOL
+        "createfile" => return Some(I64),   // CreateFileA -> HANDLE
+        "readfile" => return Some(I32),     // ReadFile -> BOOL
+        "closehandle" => return Some(I32),  // CloseHandle -> BOOL
+        _ => {}
+    }
+    HELPERS.iter().find(|h| h.0 == name).and_then(|h| h.2)
+}
+
+
+
+// ------------------------------------------------------------------ build
+impl Nat {
+    fn sig_of(&self, name: &str) -> Signature {
+        let (_, params, ret) = HELPERS.iter().find(|h| h.0 == name).expect("helper");
+        let mut s = Signature::new(isa::CallConv::WindowsFastcall);
+        for p in *params { s.params.push(AbiParam::new(*p)); }
+        if let Some(r) = ret { s.returns.push(AbiParam::new(*r)); }
+        s
+    }
+
+    fn build_fn(&mut self, name: &str, _linkage: Linkage, sig: &Signature,
+                gnames: &[&'static str], frels: &[(&str, FuncId)],
+                body: &dyn for<'x> Fn(&mut Cx<'x>)) -> Res<()> {
+        let fid = self.fids[name];
+        let mut ctx = Context::new();
+        ctx.func = Function::with_name_signature(UserFuncName::user(0, fid.as_u32()), sig.clone());
+        let mut g = HashMap::new();
+        for gn in gnames {
+            g.insert(*gn, self.module.declare_data_in_func(self.d[*gn], &mut ctx.func));
+        }
+        let mut f = HashMap::new();
+        for (fname, fid2) in frels {
+            f.insert(fname.to_string(), self.module.declare_func_in_func(*fid2, &mut ctx.func));
+        }
+        let mut fbcx = FunctionBuilderContext::new();
+        {
+            let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fbcx);
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            fb.append_block_params_for_function_params(entry);
+            let params = fb.block_params(entry).to_vec();
+            // Pre-compute symbol values in the entry block: they dominate
+            // every block, so helpers can be pure lookups (&self).
+            let mut syms = HashMap::new();
+            for (gn, gv) in &g {
+                syms.insert(*gn, fb.ins().symbol_value(self.ptrty, *gv));
+            }
+            let mut cx = Cx::new(RefCell::new(fb), syms, f, params);
+            body(&mut cx);
+            let mut fb = cx.fb.into_inner();
+            fb.seal_all_blocks();
+            fb.finalize(self.module.target_config());
+        }
+        self.module.define_function(fid, &mut ctx)
+            .map_err(|e| format!("{}: {:?}", name, e))?;
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------- helpers A
+impl Nat {
+    fn emit_helpers_a(&mut self) -> Res<()> {
+        // rt_putc(c)
+        let sig = self.sig_of("rt_putc");
+        self.build_fn("rt_putc", Linkage::Local, &sig,
+            &["outbuf", "outpos"], &[("rt_flush", self.fids["rt_flush"])],
+            &|cx: &mut Cx| {
+                let c = cx.param(0);
+                let pos0 = cx.ld(cx.sym("outpos"), 0);
+                let full = cx.icmp(IntCC::SignedGreaterThan, pos0, cx.c(65534));
+                let body = cx.blk(); let flush = cx.blk();
+                cx.brif(full, flush, body);
+                cx.at(flush);
+                cx.call("rt_flush", &[]);
+                cx.br(body);
+                cx.at(body);
+                let addr = cx.iadd(cx.sym("outbuf"), pos0);
+                cx.stb(addr, c);
+                cx.st(cx.sym("outpos"), 0, cx.iadd(pos0, cx.c(1)));
+                cx.ret();
+            })?;
+
+        // rt_flush()
+        let sig = self.sig_of("rt_flush");
+        self.build_fn("rt_flush", Linkage::Local, &sig,
+            &["outbuf", "outpos", "outh", "written"],
+            &[("writefile", self.f_writefile)],
+            &|cx: &mut Cx| {
+                let pos = cx.ld(cx.sym("outpos"), 0);
+                let zero = cx.c(0);
+                let done = cx.blk(); let dofl = cx.blk();
+                cx.brif(cx.icmp(IntCC::Equal, pos, zero), done, dofl);
+                cx.at(dofl);
+                let outh = cx.ld(cx.sym("outh"), 0);
+                let buf = cx.sym("outbuf");
+                let n32 = cx.ireduce(I32, pos);
+                let w = cx.sym("written");
+                let nul = cx.c(0);
+                cx.call("writefile", &[outh, buf, n32, w, nul]);
+                cx.st(cx.sym("outpos"), 0, zero);
+                cx.br(done);
+                cx.at(done);
+                cx.ret();
+            })?;
+
+        // rt_print_bytes(ptr, len)
+        let sig = self.sig_of("rt_print_bytes");
+        self.build_fn("rt_print_bytes", Linkage::Local, &sig,
+            &[], &[("rt_putc", self.fids["rt_putc"])],
+            &|cx: &mut Cx| {
+                let p = cx.param(0); let n = cx.param(1);
+                let i = cx.var(); cx.dvar(i, cx.c(0));
+                let cond = cx.blk(); let bd = cx.blk(); let done = cx.blk();
+                cx.br(cond);
+                cx.at(cond);
+                let iv = cx.uvar(i);
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, iv, n), bd, done);
+                cx.at(bd);
+                let b = cx.ldb(cx.iadd(p, iv));
+                cx.call("rt_putc", &[b]);
+                cx.dvar(i, cx.iadd(iv, cx.c(1)));
+                cx.br(cond);
+                cx.at(done);
+                cx.ret();
+            })?;
+
+        // rt_print_trim(ptr, len) — trailing-trimmed display (VM trim_end)
+        let sig = self.sig_of("rt_print_trim");
+        self.build_fn("rt_print_trim", Linkage::Local, &sig,
+            &[], &[("rt_trim_len", self.fids["rt_trim_len"]), ("rt_putc", self.fids["rt_putc"])],
+            &|cx: &mut Cx| {
+                let p = cx.param(0); let n = cx.param(1);
+                let l = cx.call("rt_trim_len", &[p, n]).unwrap();
+                let i = cx.var(); cx.dvar(i, cx.c(0));
+                let cond = cx.blk(); let bd = cx.blk(); let done = cx.blk();
+                cx.br(cond);
+                cx.at(cond);
+                let iv = cx.uvar(i);
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, iv, l), bd, done);
+                cx.at(bd);
+                let b = cx.ldb(cx.iadd(p, iv));
+                cx.call("rt_putc", &[b]);
+                cx.dvar(i, cx.iadd(iv, cx.c(1)));
+                cx.br(cond);
+                cx.at(done);
+                cx.ret();
+            })?;
+
+        // rt_copy(dst, src, len)
+        let sig = self.sig_of("rt_copy");
+        self.build_fn("rt_copy", Linkage::Local, &sig, &[], &[],
+            &|cx: &mut Cx| {
+                let d = cx.param(0); let s = cx.param(1); let n = cx.param(2);
+                let i = cx.var(); cx.dvar(i, cx.c(0));
+                let cond = cx.blk(); let bd = cx.blk(); let done = cx.blk();
+                cx.br(cond);
+                cx.at(cond);
+                let iv = cx.uvar(i);
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, iv, n), bd, done);
+                cx.at(bd);
+                let b = cx.ldb(cx.iadd(s, iv));
+                cx.stb(cx.iadd(d, iv), b);
+                cx.dvar(i, cx.iadd(iv, cx.c(1)));
+                cx.br(cond);
+                cx.at(done);
+                cx.ret();
+            })?;
+
+        // rt_pad(ptr, len)
+        let sig = self.sig_of("rt_pad");
+        self.build_fn("rt_pad", Linkage::Local, &sig, &[], &[],
+            &|cx: &mut Cx| {
+                let p = cx.param(0); let n = cx.param(1);
+                let i = cx.var(); cx.dvar(i, cx.c(0));
+                let cond = cx.blk(); let bd = cx.blk(); let done = cx.blk();
+                cx.br(cond);
+                cx.at(cond);
+                let iv = cx.uvar(i);
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, iv, n), bd, done);
+                cx.at(bd);
+                cx.stb(cx.iadd(p, iv), cx.c(32));
+                cx.dvar(i, cx.iadd(iv, cx.c(1)));
+                cx.br(cond);
+                cx.at(done);
+                cx.ret();
+            })?;
+
+        // rt_trim_len(ptr, len) -> i64  (length after trailing-space trim)
+        let sig = self.sig_of("rt_trim_len");
+        self.build_fn("rt_trim_len", Linkage::Local, &sig, &[], &[],
+            &|cx: &mut Cx| {
+                let p = cx.param(0); let n = cx.param(1);
+                let i = cx.var(); cx.dvar(i, n);
+                let test = cx.blk(); let cont = cx.blk(); let dec = cx.blk(); let done = cx.blk();
+                cx.br(test);
+                cx.at(test);
+                let iv = cx.uvar(i);
+                cx.brif(cx.icmp(IntCC::Equal, iv, cx.c(0)), done, cont);
+                cx.at(cont);
+                let addr = cx.iadd(p, cx.isub(iv, cx.c(1)));
+                let b = cx.ldb(addr);
+                cx.brif(cx.icmp(IntCC::NotEqual, b, cx.c(32)), done, dec);
+                cx.at(dec);
+                cx.dvar(i, cx.isub(iv, cx.c(1)));
+                cx.br(test);
+                cx.at(done);
+                cx.retn(cx.uvar(i));
+            })?;
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------- helpers B
+impl Nat {
+    fn emit_helpers_b(&mut self) -> Res<()> {
+        // rt_print_int(v)
+        let sig = self.sig_of("rt_print_int");
+        self.build_fn("rt_print_int", Linkage::Local, &sig,
+            &["tmpbuf"], &[("rt_putc", self.fids["rt_putc"])],
+            &|cx: &mut Cx| {
+                let v = cx.param(0);
+                let av = cx.var(); let t = cx.var(); let d = cx.var();
+                cx.dvar(av, v); cx.dvar(t, cx.c(0));
+                let vneg = cx.blk(); let zchk = cx.blk(); let zblk = cx.blk();
+                let dcond = cx.blk(); let dbody = cx.blk(); let ddone = cx.blk();
+                let pcond = cx.blk(); let pbody = cx.blk(); let pdone = cx.blk();
+                cx.brif(cx.icmp(IntCC::SignedLessThan, v, cx.c(0)), vneg, zchk);
+                cx.at(vneg);
+                cx.call("rt_putc", &[cx.c(45)]);
+                cx.dvar(av, cx.isub(cx.c(0), v));
+                cx.br(dcond);
+                cx.at(zchk);
+                let a0 = cx.uvar(av);
+                cx.brif(cx.icmp(IntCC::Equal, a0, cx.c(0)), zblk, dcond);
+                cx.at(zblk);
+                cx.stb(cx.sym("tmpbuf"), cx.c(48));
+                cx.dvar(t, cx.c(1));
+                cx.br(ddone);
+                cx.at(dcond);
+                let a = cx.uvar(av);
+                cx.brif(cx.icmp(IntCC::SignedGreaterThan, a, cx.c(0)), dbody, ddone);
+                cx.at(dbody);
+                let q = cx.srem(a, cx.c(10));
+                let tv = cx.uvar(t);
+                cx.stb(cx.iadd(cx.sym("tmpbuf"), tv), cx.iadd(cx.c(48), q));
+                cx.dvar(t, cx.iadd(tv, cx.c(1)));
+                cx.dvar(av, cx.sdiv(a, cx.c(10)));
+                cx.br(dcond);
+                cx.at(ddone);
+                let tv2 = cx.uvar(t);
+                cx.dvar(d, cx.isub(tv2, cx.c(1)));
+                cx.br(pcond);
+                cx.at(pcond);
+                let dv = cx.uvar(d);
+                cx.brif(cx.icmp(IntCC::SignedLessThan, dv, cx.c(0)), pdone, pbody);
+                cx.at(pbody);
+                let b = cx.ldb(cx.iadd(cx.sym("tmpbuf"), dv));
+                cx.call("rt_putc", &[b]);
+                cx.dvar(d, cx.isub(dv, cx.c(1)));
+                cx.br(pcond);
+                cx.at(pdone);
+                cx.ret();
+            })?;
+
+        // rt_print_scaled(n)  — DisplayNum: "{}.{:02}" of n/100, |n%100|
+        let sig = self.sig_of("rt_print_scaled");
+        self.build_fn("rt_print_scaled", Linkage::Local, &sig,
+            &[], &[("rt_print_int", self.fids["rt_print_int"]), ("rt_putc", self.fids["rt_putc"])],
+            &|cx: &mut Cx| {
+                let n = cx.param(0);
+                let r = cx.srem(n, cx.c(100));
+                let intonly = cx.blk(); let decpart = cx.blk();
+                cx.brif(cx.icmp(IntCC::Equal, r, cx.c(0)), intonly, decpart);
+                cx.at(intonly);
+                cx.call("rt_print_int", &[cx.sdiv(n, cx.c(100))]);
+                cx.ret();
+                cx.at(decpart);
+                cx.call("rt_print_int", &[cx.sdiv(n, cx.c(100))]);
+                cx.call("rt_putc", &[cx.c(46)]);
+                let ar = cx.sel(cx.icmp(IntCC::SignedLessThan, r, cx.c(0)),
+                                cx.isub(cx.c(0), r), r);
+                let d1 = cx.sdiv(ar, cx.c(10));
+                let d2 = cx.srem(ar, cx.c(10));
+                cx.call("rt_putc", &[cx.iadd(cx.c(48), d1)]);
+                cx.call("rt_putc", &[cx.iadd(cx.c(48), d2)]);
+                cx.ret();
+            })?;
+
+        // rt_find(hay, haylen, needle, needlelen, start) -> i64 (-1 if absent)
+        let sig = self.sig_of("rt_find");
+        self.build_fn("rt_find", Linkage::Local, &sig, &[], &[],
+            &|cx: &mut Cx| {
+                let hay = cx.param(0); let hl = cx.param(1);
+                let nd = cx.param(2); let nl = cx.param(3); let st = cx.param(4);
+                let i = cx.var(); let j = cx.var();
+                let retm1 = cx.blk(); let init = cx.blk();
+                cx.brif(cx.icmp(IntCC::Equal, nl, cx.c(0)), retm1, init);
+                cx.at(init);
+                cx.dvar(i, st);
+                let cond = cx.blk(); let scan = cx.blk();
+                cx.br(cond);
+                cx.at(cond);
+                let iv = cx.uvar(i);
+                let sum = cx.iadd(iv, nl);
+                cx.brif(cx.icmp(IntCC::UnsignedLessThanOrEqual, sum, hl), scan, retm1);
+                cx.at(scan);
+                cx.dvar(j, cx.c(0));
+                let scond = cx.blk(); let sbody = cx.blk();
+                let smatch = cx.blk(); let smism = cx.blk(); let snext = cx.blk();
+                cx.br(scond);
+                cx.at(scond);
+                let jv = cx.uvar(j);
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, jv, nl), sbody, smatch);
+                cx.at(sbody);
+                let ah = cx.iadd(cx.iadd(hay, iv), jv);
+                let an = cx.iadd(nd, jv);
+                let b1 = cx.ldb(ah); let b2 = cx.ldb(an);
+                cx.brif(cx.icmp(IntCC::Equal, b1, b2), snext, smism);
+                cx.at(snext);
+                cx.dvar(j, cx.iadd(jv, cx.c(1)));
+                cx.br(scond);
+                cx.at(smatch);
+                cx.retn(iv);
+                cx.at(smism);
+                cx.dvar(i, cx.iadd(iv, cx.c(1)));
+                cx.br(cond);
+                cx.at(retm1);
+                cx.retn(cx.c(-1));
+            })?;
+
+        // rt_str_cmp(a, alen, b, blen) -> i64 (-1/0/1), trailing-trimmed compare
+        let sig = self.sig_of("rt_str_cmp");
+        self.build_fn("rt_str_cmp", Linkage::Local, &sig,
+            &[], &[("rt_trim_len", self.fids["rt_trim_len"])],
+            &|cx: &mut Cx| {
+                let a = cx.param(0); let al = cx.param(1);
+                let b = cx.param(2); let bl = cx.param(3);
+                let la = cx.call("rt_trim_len", &[a, al]).unwrap();
+                let lb = cx.call("rt_trim_len", &[b, bl]).unwrap();
+                let m = cx.sel(cx.icmp(IntCC::UnsignedLessThan, la, lb), la, lb);
+                let i = cx.var(); cx.dvar(i, cx.c(0));
+                let cond = cx.blk(); let bd = cx.blk(); let nx = cx.blk();
+                let diff = cx.blk(); let tail = cx.blk();
+                cx.br(cond);
+                cx.at(cond);
+                let iv = cx.uvar(i);
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, iv, m), bd, tail);
+                cx.at(bd);
+                let x = cx.ldb(cx.iadd(a, iv));
+                let y = cx.ldb(cx.iadd(b, iv));
+                cx.brif(cx.icmp(IntCC::NotEqual, x, y), diff, nx);
+                cx.at(nx);
+                cx.dvar(i, cx.iadd(iv, cx.c(1)));
+                cx.br(cond);
+                cx.at(diff);
+                let dv = cx.isub(x, y);
+                let r = cx.sel(cx.icmp(IntCC::SignedLessThan, dv, cx.c(0)),
+                               cx.c(-1),
+                               cx.sel(cx.icmp(IntCC::SignedGreaterThan, dv, cx.c(0)), cx.c(1), cx.c(0)));
+                cx.retn(r);
+                cx.at(tail);
+                let r = cx.sel(cx.icmp(IntCC::SignedGreaterThan, la, lb), cx.c(1),
+                          cx.sel(cx.icmp(IntCC::SignedLessThan, la, lb), cx.c(-1), cx.c(0)));
+                cx.retn(r);
+            })?;
+
+        // rt_err(msgptr, msglen)
+        let sig = self.sig_of("rt_err");
+        self.build_fn("rt_err", Linkage::Local, &sig,
+            &[], &[("rt_print_bytes", self.fids["rt_print_bytes"]),
+                   ("rt_flush", self.fids["rt_flush"]),
+                   ("exit", self.f_exit)],
+            &|cx: &mut Cx| {
+                let p = cx.param(0); let n = cx.param(1);
+                cx.call("rt_print_bytes", &[p, n]);
+                cx.call("rt_flush", &[]);
+                cx.call("exit", &[cx.c32(1)]);
+                cx.ret();
+            })?;
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------- helpers C
+impl Nat {
+    fn emit_helpers_c(&mut self) -> Res<()> {
+        // rt_format_num(dst, n, dec, intd, cap) -> i64
+        let sig = self.sig_of("rt_format_num");
+        self.build_fn("rt_format_num", Linkage::Local, &sig,
+            &["tmpbuf", "fmtbuf", "pow10"],
+            &[("rt_copy", self.fids["rt_copy"]), ("rt_pad", self.fids["rt_pad"])],
+            &|cx: &mut Cx| {
+                let dst = cx.param(0); let v = cx.param(1);
+                let dec = cx.param(2); let intd = cx.param(3); let cap = cx.param(4);
+                let p = cx.var(); let t = cx.var(); let av = cx.var();
+                let z = cx.var(); let d = cx.var(); let k = cx.var();
+                cx.dvar(p, cx.c(0)); cx.dvar(t, cx.c(0));
+                let neg = cx.icmp(IntCC::SignedLessThan, v, cx.c(0));
+                let a = cx.sel(neg, cx.isub(cx.c(0), v), v);
+                let ip = cx.sdiv(a, cx.c(100));
+                let fp = cx.srem(a, cx.c(100));
+                cx.dvar(av, ip);
+                let putneg = cx.blk(); let putip = cx.blk();
+                cx.brif(neg, putneg, putip);
+                cx.at(putneg);
+                cx.stb(cx.sym("fmtbuf"), cx.c(45));
+                cx.dvar(p, cx.c(1));
+                cx.br(putip);
+                cx.at(putip);
+                let ipzero = cx.blk(); let dcond = cx.blk(); let dbody = cx.blk(); let ddone = cx.blk();
+                cx.brif(cx.icmp(IntCC::Equal, ip, cx.c(0)), ipzero, dcond);
+                cx.at(ipzero);
+                cx.stb(cx.sym("tmpbuf"), cx.c(48));
+                cx.dvar(t, cx.c(1));
+                cx.br(ddone);
+                cx.at(dcond);
+                let avv = cx.uvar(av);
+                cx.brif(cx.icmp(IntCC::SignedGreaterThan, avv, cx.c(0)), dbody, ddone);
+                cx.at(dbody);
+                let q = cx.srem(avv, cx.c(10));
+                let tv = cx.uvar(t);
+                cx.stb(cx.iadd(cx.sym("tmpbuf"), tv), cx.iadd(cx.c(48), q));
+                cx.dvar(t, cx.iadd(tv, cx.c(1)));
+                cx.dvar(av, cx.sdiv(avv, cx.c(10)));
+                cx.br(dcond);
+                cx.at(ddone);
+                let tv = cx.uvar(t);
+                let zc = cx.sel(cx.icmp(IntCC::SignedLessThan, tv, intd),
+                                cx.isub(intd, tv), cx.c(0));
+                cx.dvar(z, cx.c(0));
+                let zcond = cx.blk(); let zbody = cx.blk(); let zdig = cx.blk();
+                cx.br(zcond);
+                cx.at(zcond);
+                let zv = cx.uvar(z);
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, zv, zc), zbody, zdig);
+                cx.at(zbody);
+                let pv = cx.uvar(p);
+                cx.stb(cx.iadd(cx.sym("fmtbuf"), pv), cx.c(48));
+                cx.dvar(p, cx.iadd(pv, cx.c(1)));
+                cx.dvar(z, cx.iadd(zv, cx.c(1)));
+                cx.br(zcond);
+                cx.at(zdig);
+                let tv = cx.uvar(t);
+                cx.dvar(d, cx.isub(tv, cx.c(1)));
+                let dc2 = cx.blk(); let db2 = cx.blk(); let de2 = cx.blk();
+                cx.br(dc2);
+                cx.at(dc2);
+                let dv = cx.uvar(d);
+                cx.brif(cx.icmp(IntCC::SignedLessThan, dv, cx.c(0)), de2, db2);
+                cx.at(db2);
+                let ch = cx.ldb(cx.iadd(cx.sym("tmpbuf"), dv));
+                let pv = cx.uvar(p);
+                cx.stb(cx.iadd(cx.sym("fmtbuf"), pv), ch);
+                cx.dvar(p, cx.iadd(pv, cx.c(1)));
+                cx.dvar(d, cx.isub(dv, cx.c(1)));
+                cx.br(dc2);
+                cx.at(de2);
+                let fin = cx.blk(); let putdot = cx.blk();
+                cx.brif(cx.icmp(IntCC::Equal, dec, cx.c(0)), fin, putdot);
+                cx.at(putdot);
+                let pv = cx.uvar(p);
+                cx.stb(cx.iadd(cx.sym("fmtbuf"), pv), cx.c(46));
+                cx.dvar(p, cx.iadd(pv, cx.c(1)));
+                cx.dvar(k, cx.isub(dec, cx.c(1)));
+                let kcond = cx.blk(); let kbody = cx.blk();
+                cx.br(kcond);
+                cx.at(kcond);
+                let kv = cx.uvar(k);
+                cx.brif(cx.icmp(IntCC::SignedLessThan, kv, cx.c(0)), fin, kbody);
+                cx.at(kbody);
+                let pw = cx.ld(cx.iadd(cx.sym("pow10"), cx.imul(kv, cx.c(8))), 0);
+                let q = cx.sdiv(fp, pw);
+                let dgt = cx.srem(q, cx.c(10));
+                let pv = cx.uvar(p);
+                cx.stb(cx.iadd(cx.sym("fmtbuf"), pv), cx.iadd(cx.c(48), dgt));
+                cx.dvar(p, cx.iadd(pv, cx.c(1)));
+                cx.dvar(k, cx.isub(kv, cx.c(1)));
+                cx.br(kcond);
+                cx.at(fin);
+                let pv = cx.uvar(p);
+                let m = cx.sel(cx.icmp(IntCC::UnsignedLessThan, pv, cap), pv, cap);
+                cx.call("rt_copy", &[dst, cx.sym("fmtbuf"), m]);
+                let rem = cx.isub(cap, m);
+                cx.call("rt_pad", &[cx.iadd(dst, m), rem]);
+                cx.retn(m);
+            })?;
+
+        // rt_parse_num(ptr, len) -> i64
+        let sig = self.sig_of("rt_parse_num");
+        self.build_fn("rt_parse_num", Linkage::Local, &sig, &[], &[],
+            &|cx: &mut Cx| {
+                let p = cx.param(0); let n = cx.param(1);
+                let i = cx.var(); let negv = cx.var();
+                let ipv = cx.var(); let fpv = cx.var(); let cnt = cx.var();
+                cx.dvar(i, cx.c(0)); cx.dvar(negv, cx.c(0));
+                cx.dvar(ipv, cx.c(0)); cx.dvar(fpv, cx.c(0)); cx.dvar(cnt, cx.c(0));
+                let tl = cx.blk(); let tlb = cx.blk(); let tln = cx.blk();
+                let sign = cx.blk(); let il = cx.blk(); let ilb = cx.blk(); let ildig = cx.blk();
+                let fracchk = cx.blk(); let fcload = cx.blk(); let fracinit = cx.blk();
+                let fl = cx.blk(); let inbchk = cx.blk(); let loadchk = cx.blk(); let flb = cx.blk();
+                let flp = cx.blk(); let flp2 = cx.blk(); let finish = cx.blk();
+                cx.br(tl);
+                cx.at(tl);
+                let iv = cx.uvar(i);
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, iv, n), tlb, sign);
+                cx.at(tlb);
+                let b = cx.ldb(cx.iadd(p, iv));
+                cx.brif(cx.icmp(IntCC::Equal, b, cx.c(32)), tln, sign);
+                cx.at(tln);
+                cx.dvar(i, cx.iadd(iv, cx.c(1)));
+                cx.br(tl);
+                cx.at(sign);
+                let iv = cx.uvar(i);
+                let inb = cx.icmp(IntCC::UnsignedLessThan, iv, n);
+                let addr = cx.sel(inb, cx.iadd(p, iv), p);
+                let b = cx.ldb(addr);
+                let isminus = cx.icmp(IntCC::Equal, b, cx.c(45));
+                cx.dvar(negv, cx.sel(isminus, cx.c(1), cx.c(0)));
+                let isplus = cx.icmp(IntCC::Equal, b, cx.c(43));
+                let adv = cx.sel(isminus, cx.iadd(iv, cx.c(1)),
+                             cx.sel(isplus, cx.iadd(iv, cx.c(1)), iv));
+                cx.dvar(i, adv);
+                cx.br(il);
+                cx.at(il);
+                let iv = cx.uvar(i);
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, iv, n), ilb, fracchk);
+                cx.at(ilb);
+                let b = cx.ldb(cx.iadd(p, iv));
+                let sub = cx.isub(b, cx.c(48));
+                let dig = cx.icmp(IntCC::UnsignedLessThanOrEqual, sub, cx.c(9));
+                cx.brif(dig, ildig, fracchk);
+                cx.at(ildig);
+                let dgt = cx.isub(b, cx.c(48));
+                let cur = cx.uvar(ipv);
+                cx.dvar(ipv, cx.iadd(cx.imul(cur, cx.c(10)), dgt));
+                cx.dvar(i, cx.iadd(iv, cx.c(1)));
+                cx.br(il);
+                cx.at(fracchk);
+                let iv = cx.uvar(i);
+                let inb = cx.icmp(IntCC::UnsignedLessThan, iv, n);
+                cx.brif(inb, fcload, finish);
+                cx.at(fcload);
+                let b = cx.ldb(cx.iadd(p, iv));
+                let isdot = cx.icmp(IntCC::Equal, b, cx.c(46));
+                cx.brif(isdot, fracinit, finish);
+                cx.at(fracinit);
+                cx.dvar(i, cx.iadd(iv, cx.c(1)));
+                cx.br(fl);
+                cx.at(fl);
+                let cv = cx.uvar(cnt);
+                let notlt2 = cx.icmp(IntCC::SignedGreaterThanOrEqual, cv, cx.c(2));
+                cx.brif(notlt2, flp, inbchk);
+                cx.at(inbchk);
+                let iv = cx.uvar(i);
+                let inb = cx.icmp(IntCC::UnsignedLessThan, iv, n);
+                cx.brif(inb, loadchk, flp);
+                cx.at(loadchk);
+                let b = cx.ldb(cx.iadd(p, cx.uvar(i)));
+                let sub = cx.isub(b, cx.c(48));
+                let dig = cx.icmp(IntCC::UnsignedLessThanOrEqual, sub, cx.c(9));
+                cx.brif(dig, flb, flp);
+                cx.at(flb);
+                let iv = cx.uvar(i); let cv = cx.uvar(cnt);
+                let dgt = cx.isub(b, cx.c(48));
+                let fp0 = cx.uvar(fpv);
+                cx.dvar(fpv, cx.iadd(cx.imul(fp0, cx.c(10)), dgt));
+                cx.dvar(cnt, cx.iadd(cv, cx.c(1)));
+                cx.dvar(i, cx.iadd(iv, cx.c(1)));
+                cx.br(fl);
+                cx.at(flp);
+                let cv = cx.uvar(cnt);
+                cx.brif(cx.icmp(IntCC::SignedLessThan, cv, cx.c(2)), flp2, finish);
+                cx.at(flp2);
+                let fp0 = cx.uvar(fpv);
+                cx.dvar(fpv, cx.imul(fp0, cx.c(10)));
+                cx.dvar(cnt, cx.iadd(cv, cx.c(1)));
+                cx.br(flp);
+                cx.at(finish);
+                let ip0 = cx.uvar(ipv); let fp0 = cx.uvar(fpv);
+                let val = cx.iadd(cx.imul(ip0, cx.c(100)), fp0);
+                let nv = cx.uvar(negv);
+                let r = cx.sel(cx.icmp(IntCC::Equal, nv, cx.c(1)), cx.isub(cx.c(0), val), val);
+                cx.retn(r);
+            })?;
+
+        // rt_cat_part(dst, dstlen, off, src, slen, dk, dp, dlen) -> i64
+        let sig = self.sig_of("rt_cat_part");
+        self.build_fn("rt_cat_part", Linkage::Local, &sig,
+            &["space"],
+            &[("rt_find", self.fids["rt_find"]), ("rt_copy", self.fids["rt_copy"])],
+            &|cx: &mut Cx| {
+                let dst = cx.param(0); let dstlen = cx.param(1); let off = cx.param(2);
+                let src = cx.param(3); let slen = cx.param(4);
+                let dk = cx.param(5); let dp = cx.param(6); let dlen = cx.param(7);
+                let ce = cx.var();
+                let pk = cx.var();
+                let size = cx.blk(); let nonsize = cx.blk();
+                let spc = cx.blk(); let lit = cx.blk(); let found = cx.blk(); let copy = cx.blk();
+                cx.brif(cx.icmp(IntCC::Equal, dk, cx.c(0)), size, nonsize);
+                cx.at(size);
+                cx.dvar(ce, slen);
+                cx.br(copy);
+                cx.at(nonsize);
+                cx.brif(cx.icmp(IntCC::Equal, dk, cx.c(1)), spc, lit);
+                cx.at(spc);
+                let sptr = cx.sym("space"); // address of the space byte, not its value
+                let pos = cx.call("rt_find", &[src, slen, sptr, cx.c(1), cx.c(0)]).unwrap();
+                cx.dvar(pk, pos);
+                cx.br(found);
+                cx.at(lit);
+                let pos = cx.call("rt_find", &[src, slen, dp, dlen, cx.c(0)]).unwrap();
+                cx.dvar(pk, pos);
+                cx.br(found);
+                cx.at(found);
+                let pv = cx.uvar(pk);
+                cx.dvar(ce, cx.sel(cx.icmp(IntCC::Equal, pv, cx.c(-1)), slen, pv));
+                cx.br(copy);
+                cx.at(copy);
+                let cev = cx.uvar(ce);
+                let room = cx.isub(dstlen, off);
+                let m = cx.sel(cx.icmp(IntCC::UnsignedLessThan, room, cev), room, cev);
+                cx.call("rt_copy", &[cx.iadd(dst, off), src, m]);
+                cx.retn(cx.iadd(off, m));
+            })?;
+        Ok(())
+    }
+}
+
+
+// ============================================================ module setup
+impl Nat {
+    fn new(comp: &Compiled) -> Res<Nat> {
+        // ---- data layout ----
+        let mut vars = Vec::new();
+        let mut vars_bytes: Vec<u8> = Vec::new();
+        for d in &comp.vars {
+            let len = d.len.max(0) as usize;
+            let off = vars_bytes.len();
+            if d.alnum {
+                let mut b = vec![b' '; len];
+                if let Some(Item::Str(s)) = &d.init {
+                    let sb = s.as_bytes();
+                    let m = sb.len().min(len);
+                    b[..m].copy_from_slice(&sb[..m]);
+                }
+                vars_bytes.extend_from_slice(&b);
+                vars.push(VarSlot { off: off as u32, len, alnum: true,
+                                    dec: d.dec_digits, int: d.int_digits });
+            } else {
+                let v = match &d.init { Some(Item::Num(n)) => *n, _ => 0 };
+                vars_bytes.extend_from_slice(&v.to_le_bytes());
+                vars.push(VarSlot { off: off as u32, len: 8, alnum: false,
+                                    dec: d.dec_digits, int: d.int_digits });
+            }
+        }
+        let mut strs = Vec::new();
+        let mut strs_bytes: Vec<u8> = Vec::new();
+        for s in &comp.strs {
+            strs.push((strs_bytes.len() as u32, s.len()));
+            strs_bytes.extend_from_slice(s.as_bytes());
+            strs_bytes.push(0); // NUL-terminate: C APIs (CreateFileA) need it
+        }
+        let mut pow10: Vec<u8> = Vec::new();
+        for i in 0..19 { pow10.extend_from_slice(&10i64.pow(i as u32).to_le_bytes()); }
+
+        // ---- module ----
+        let isa = isa::lookup(Triple::host())
+            .map_err(|e| format!("isa lookup: {}", e))?
+            .finish(settings::Flags::new(settings::builder()))
+            .map_err(|e| format!("isa finish: {}", e))?;
+        let mut module = ObjectModule::new(
+            ObjectBuilder::new(isa, "cobolc", default_libcall_names())
+                .map_err(|e| format!("object module: {}", e))?);
+        let ptrty = module.target_config().pointer_type();
+
+        // ---- kernel32 imports ----
+        let mut s = Signature::new(isa::CallConv::WindowsFastcall);
+        s.call_conv = isa::CallConv::WindowsFastcall;
+        s.params.push(AbiParam::new(I32));
+        s.returns.push(AbiParam::new(I64));
+        let f_getsh = module.declare_function("GetStdHandle",
+                        Linkage::Import, &s).map_err(merr)?;
+        let mut s = Signature::new(isa::CallConv::WindowsFastcall);
+        s.call_conv = isa::CallConv::WindowsFastcall;
+        for t in [I64, I64, I32, I64, I64] { s.params.push(AbiParam::new(t)); }
+        s.returns.push(AbiParam::new(I32));
+        let f_writefile = module.declare_function("WriteFile",
+                        Linkage::Import, &s).map_err(merr)?;
+        // CreateFileA(name, access, share, sec, disp, flags, template) -> HANDLE
+        let mut s = Signature::new(isa::CallConv::WindowsFastcall);
+        s.call_conv = isa::CallConv::WindowsFastcall;
+        for t in [I64, I32, I32, I64, I32, I32, I64] { s.params.push(AbiParam::new(t)); }
+        s.returns.push(AbiParam::new(I64));
+        let f_createfile = module.declare_function("CreateFileA",
+                        Linkage::Import, &s).map_err(merr)?;
+        // ReadFile(h, buf, n, &read, overlapped) -> BOOL
+        let mut s = Signature::new(isa::CallConv::WindowsFastcall);
+        s.call_conv = isa::CallConv::WindowsFastcall;
+        for t in [I64, I64, I32, I64, I64] { s.params.push(AbiParam::new(t)); }
+        s.returns.push(AbiParam::new(I32));
+        let f_readfile = module.declare_function("ReadFile",
+                        Linkage::Import, &s).map_err(merr)?;
+        // CloseHandle(h) -> BOOL
+        let mut s = Signature::new(isa::CallConv::WindowsFastcall);
+        s.call_conv = isa::CallConv::WindowsFastcall;
+        s.params.push(AbiParam::new(I64));
+        s.returns.push(AbiParam::new(I32));
+        let f_closehandle = module.declare_function("CloseHandle",
+                        Linkage::Import, &s).map_err(merr)?;
+        let mut s = Signature::new(isa::CallConv::WindowsFastcall);
+        s.call_conv = isa::CallConv::WindowsFastcall;
+        s.params.push(AbiParam::new(I32));
+        let f_exit = module.declare_function("ExitProcess",
+                        Linkage::Import, &s).map_err(merr)?;
+
+        Ok(Nat { module, ptrty, vars, strs,
+                 d: HashMap::new(), fids: HashMap::new(),
+                 f_writefile, f_createfile, f_readfile, f_closehandle,
+                 f_getsh, f_exit,
+                 sites: Vec::new() })
+    }
+
+    fn def_data(&mut self, name: &'static str, linkage: Linkage,
+                writable: bool, bytes: Vec<u8>) -> Res<()> {
+        let mut dd = DataDescription::new();
+        dd.define(bytes.into_boxed_slice());
+        let id = self.module.declare_data(name, linkage, writable, false)
+            .map_err(merr)?;
+        self.module.define_data(id, &dd).map_err(merr)?;
+        self.d.insert(name, id);
+        Ok(())
+    }
+
+    fn def_zeroinit(&mut self, name: &'static str, bytes: usize) -> Res<()> {
+        let mut dd = DataDescription::new();
+        dd.define_zeroinit(bytes);
+        let id = self.module.declare_data(name, Linkage::Local, true, false)
+            .map_err(merr)?;
+        self.module.define_data(id, &dd).map_err(merr)?;
+        self.d.insert(name, id);
+        Ok(())
+    }
+
+    fn declare_all(&mut self, comp: &Compiled) -> Res<()> {
+        // ---- data objects ----
+        // __vars is rebuilt above; re-emit with initial contents.
+        let mut vars_bytes: Vec<u8> = Vec::new();
+        for (d, slot) in comp.vars.iter().zip(self.vars.iter()) {
+            if d.alnum {
+                let mut b = vec![b' '; slot.len];
+                if let Some(Item::Str(s)) = &d.init {
+                    let sb = s.as_bytes();
+                    let m = sb.len().min(slot.len);
+                    b[..m].copy_from_slice(&sb[..m]);
+                }
+                vars_bytes.extend_from_slice(&b);
+            } else {
+                let v = match &d.init { Some(Item::Num(n)) => *n, _ => 0 };
+                vars_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        self.def_data("vars", Linkage::Local, true, vars_bytes)?;
+        let mut strs_bytes: Vec<u8> = Vec::new();
+        for s in &comp.strs {
+            strs_bytes.extend_from_slice(s.as_bytes());
+            strs_bytes.push(0); // keep in sync with the offset table above
+        }
+        self.def_data("strs", Linkage::Local, false, strs_bytes)?;
+        self.def_zeroinit("outbuf", 65536)?;
+        self.def_zeroinit("outpos", 8)?;
+        self.def_zeroinit("outh", 8)?;
+        self.def_zeroinit("written", 8)?;
+        self.def_zeroinit("files", 8 * 16)?; // open file handles, by FD slot
+        self.def_zeroinit("nread", 8)?;      // ReadFile bytes-read scratch
+        self.def_zeroinit("scratch", 65536)?;
+        self.def_zeroinit("tmpbuf", 256)?;
+        self.def_zeroinit("fmtbuf", 512)?;
+        self.def_zeroinit("callstack", 8 * 8192)?;
+        self.def_zeroinit("sp", 8)?;
+        let mut pow10: Vec<u8> = Vec::new();
+        for i in 0..19 { pow10.extend_from_slice(&10i64.pow(i as u32).to_le_bytes()); }
+        self.def_data("pow10", Linkage::Local, false, pow10)?;
+        self.def_data("space", Linkage::Local, false, vec![32])?;
+        self.def_zeroinit("errmsg", 128)?;
+
+        // ---- runtime helpers ----
+        for (name, _, _) in HELPERS {
+            let sig = self.sig_of(name);
+            let fid = self.module.declare_function(name, Linkage::Local, &sig)
+                .map_err(merr)?;
+            self.fids.insert(name.to_string(), fid);
+        }
+
+        // ---- string-operation sites ----
+        for (i, ins) in comp.ins.iter().enumerate() {
+            let is_site = matches!(ins,
+                Ins::StrCat { .. } | Ins::StrSplit { .. } |
+                Ins::InspectCount { .. } | Ins::InspectReplace { .. });
+            if is_site {
+                let k = self.sites.len();
+                let name = format!("__site_{}", k);
+                let sig = Signature::new(isa::CallConv::WindowsFastcall);
+                let fid = self.module.declare_function(&name, Linkage::Local, &sig)
+                    .map_err(merr)?;
+                self.fids.insert(name.clone(), fid);
+                self.sites.push((i, fid));
+            }
+        }
+
+        // ---- entry point ----
+        let mut s = Signature::new(isa::CallConv::WindowsFastcall);
+        s.returns.push(AbiParam::new(I64));
+        let fid = self.module.declare_function("cobol_main",
+                        Linkage::Export, &s).map_err(merr)?;
+        self.fids.insert("cobol_main".to_string(), fid);
+        Ok(())
+    }
+}
+
+// ============================================================ build + link
+/// Compile `comp` to a standalone .exe. Returns the object bytes too so the
+/// caller can keep them for debugging.
+pub fn build_native_exe(comp: &Compiled, obj_path: &Path, exe_path: &Path) -> Res<()> {
+    let mut nat = Nat::new(comp)?;
+    nat.declare_all(comp)?;
+    nat.emit_helpers_a()?;
+    nat.emit_helpers_b()?;
+    nat.emit_helpers_c()?;
+    nat.emit_sites(comp)?;
+    nat.emit_main(comp)?;
+    let product = nat.module.finish();
+    let bytes = product.emit().map_err(|e| format!("object emit: {}", e))?;
+    std::fs::write(obj_path, &bytes)
+        .map_err(|e| format!("write {}: {}", obj_path.display(), e))?;
+    link_exe(obj_path, exe_path)
+}
+
+/// Link the COFF object into a standalone PE executable using rust-lld
+/// (shipped with the Rust GNU toolchain) and the self-contained kernel32
+/// import library. No MSVC or MinGW installation required.
+fn link_exe(obj_path: &Path, exe_path: &Path) -> Res<()> {
+    let (lld, k32) = find_toolchain()?;
+    let status = Command::new(&lld)
+        .arg("/NOLOGO")
+        .arg("/SUBSYSTEM:CONSOLE")
+        .arg("/ENTRY:cobol_main")
+        .arg(obj_path)
+        .arg(&k32)
+        .arg(format!("/OUT:{}", exe_path.display()))
+        .output()
+        .map_err(|e| format!("spawn {}: {}", lld.display(), e))?;
+    if !status.status.success() {
+        let mut msg = String::from_utf8_lossy(&status.stderr).to_string();
+        if msg.trim().is_empty() {
+            msg = String::from_utf8_lossy(&status.stdout).to_string();
+        }
+        return Err(format!("link failed: {}", msg.trim()));
+    }
+    Ok(())
+}
+
+/// Locate rust-lld.exe and the self-contained libkernel32.a inside the
+/// installed Rust GNU toolchain.
+fn find_toolchain() -> Res<(PathBuf, PathBuf)> {
+    let rustup_home = std::env::var("RUSTUP_HOME").unwrap_or_else(|_| {
+        let home = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
+        format!("{}/.rustup", home.replace('\\', "/"))
+    });
+    let tc_root = Path::new(&rustup_home).join("toolchains");
+    let entries = std::fs::read_dir(&tc_root)
+        .map_err(|e| format!("cannot read {}: {}", tc_root.display(), e))?;
+    let mut first_err = None;
+    for e in entries.flatten() {
+        let tc = e.path();
+        let lld = tc.join("lib/rustlib/x86_64-pc-windows-gnu/bin/gcc-ld/lld-link.exe");
+        let k32 = tc.join("lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained/libkernel32.a");
+        if lld.exists() && k32.exists() {
+            return Ok((lld, k32));
+        }
+        if lld.exists() {
+            first_err.get_or_insert(format!("missing libkernel32.a in {}", tc.display()));
+        }
+    }
+    Err(first_err.unwrap_or_else(|| {
+        "no Rust GNU toolchain with rust-lld found (looked under RUSTUP_HOME/toolchains)".into()
+    }))
+}
+
+
+// ============================================================ string sites
+
+/// Resolve a StrSrc to (address, length-as-Value). Numeric vars are
+/// formatted into __tmpbuf (matching the VM's src_chars).
+/// Append `src[0..len]` bytes into __scratch at the running write position
+/// variable `ov`, clamped so __scratch never overflows (65000-byte budget).
+fn site_append(cx: &mut Cx, ov: Variable, src: ir::Value, len: ir::Value) {
+    let o = cx.uvar(ov);
+    let rem = cx.isub(cx.c(65000), o);
+    let m = cx.sel(cx.icmp(IntCC::UnsignedLessThan, len, rem), len, rem);
+    cx.call("rt_copy", &[cx.iadd(cx.sym("scratch"), o), src, m]);
+    cx.dvar(ov, cx.iadd(o, m));
+}
+
+fn site_src(cx: &mut Cx, src: &StrSrc, vars: &[VarSlot],
+            strs: &[(u32, usize)]) -> (ir::Value, ir::Value) {
+    match src {
+        StrSrc::Lit(k) => {
+            let (off, len) = strs[*k];
+            (cx.iadd(cx.sym("strs"), cx.c(off as i64)), cx.c(len as i64))
+        }
+        StrSrc::Var(i) => {
+            let sl = &vars[*i];
+            if sl.alnum {
+                (cx.iadd(cx.sym("vars"), cx.c(sl.off as i64)),
+                 cx.c(sl.len as i64))
+            } else {
+                let x = cx.ld(cx.sym("vars"), sl.off as i32);
+                let w = cx.call("rt_format_num",
+                    &[cx.sym("tmpbuf"), x, cx.c(sl.dec as i64),
+                      cx.c(sl.int as i64), cx.c(200)]).unwrap();
+                (cx.sym("tmpbuf"), w)
+            }
+        }
+    }
+}
+
+impl Nat {
+    fn emit_sites(&mut self, comp: &Compiled) -> Res<()> {
+        let vars = self.vars.clone();
+        let strs = self.strs.clone();
+        let sites = self.sites.clone();
+        for (k, &(ins_idx, _fid)) in sites.iter().enumerate() {
+            let name = format!("__site_{}", k);
+            let ins = &comp.ins[ins_idx];
+            let gnames: Vec<&'static str> =
+                vec!["vars", "strs", "tmpbuf", "space"];
+            let mut frels: Vec<(&str, FuncId)> = vec![
+                ("rt_format_num", self.fids["rt_format_num"]),
+                ("rt_copy", self.fids["rt_copy"]),
+                ("rt_pad", self.fids["rt_pad"]),
+                ("rt_find", self.fids["rt_find"]),
+            ];
+            match ins {
+                Ins::StrCat { parts, dst } => {
+                    let dslot = vars[*dst].clone();
+                    let parts = parts.clone();
+                    let dlen = dslot.len as i64;
+                    let doff = dslot.off as i32;
+                    frels.push(("rt_cat_part", self.fids["rt_cat_part"]));
+                    let n_parts = parts.len();
+                    self.build_fn(&name, Linkage::Local, &Signature::new(isa::CallConv::WindowsFastcall),
+                        &gnames, &frels,
+                        &|cx: &mut Cx| {
+                            let daddr = cx.iadd(cx.sym("vars"), cx.c(doff as i64));
+                            cx.call("rt_pad", &[daddr, cx.c(dlen)]);
+                            let mut off = cx.c(0);
+                            for p in &parts {
+                                let (saddr, slen) =
+                                    site_src(cx, &p.src, &vars, &strs);
+                                let (dk, dp, dl) = match &p.delim {
+                                    None | Some(StrDelim::Size) =>
+                                        (cx.c(0), cx.c(0), cx.c(0)),
+                                    Some(StrDelim::Space) =>
+                                        (cx.c(1), cx.c(0), cx.c(0)),
+                                    Some(StrDelim::Lit(li)) => {
+                                        let (dp, dl) =
+                                            site_src(cx, &StrSrc::Lit(*li),
+                                                      &vars, &strs);
+                                        (cx.c(2), dp, dl)
+                                    }
+                                };
+                                off = cx.call("rt_cat_part", &[daddr,
+                                    cx.c(dlen), off, saddr, slen,
+                                    dk, dp, dl]).unwrap();
+                            }
+                            let _ = n_parts;
+                            cx.ret();
+                        })?;
+                }
+                Ins::StrSplit { src, default_delim, dests, tally } => {
+                let src = src.clone();
+                let dd = default_delim.clone();
+                let tally = *tally;
+                // precompute dest info
+                let mut sdests: Vec<SDest> = Vec::new();
+                for (di, dspec) in dests.iter() {
+                    let slot = &vars[*di];
+                    let d = dspec.as_ref().unwrap_or(&dd);
+                    let (dk, lit) = match d {
+                        StrDelim::Size => (0, None),
+                        StrDelim::Space => (1, None),
+                        StrDelim::Lit(k) => (2, Some(*k)),
+                    };
+                    sdests.push(SDest { off: slot.off as i32,
+                                         len: slot.len.max(0) as i64, dk, lit });
+                }
+                let n_dests = sdests.len();
+                self.build_fn(&name, Linkage::Local, &Signature::new(isa::CallConv::WindowsFastcall),
+                    &gnames, &frels,
+                    &|cx: &mut Cx| {
+                        let (saddr, slen) = site_src(cx, &src, &vars, &strs);
+                        let offv = cx.var();
+                        let cntv = cx.var();
+                        let cev = cx.var();
+                        let nxv = cx.var();
+                        cx.dvar(offv, cx.c(0));
+                        cx.dvar(cntv, cx.c(0));
+                        let mut bs: Vec<SBlocks> = Vec::new();
+                        for _ in 0..n_dests {
+                            bs.push(SBlocks {
+                                jtop: cx.blk(), jseg: cx.blk(), jdisp: cx.blk(),
+                                jsize: cx.blk(), jsp: cx.blk(), jsp_f: cx.blk(),
+                                jlit: cx.blk(), jlit_f: cx.blk(), jlit2: cx.blk(),
+                                jcopy: cx.blk(), jpad: cx.blk(), jnext: cx.blk(),
+                            });
+                        }
+                        let endblk = cx.blk();
+                        if n_dests > 0 {
+                            cx.br(bs[0].jtop);
+                        } else {
+                            cx.br(endblk);
+                        }
+                        for k in 0..n_dests {
+                            let d = &sdests[k];
+                            let b = bs[k];
+                            cx.at(b.jtop);
+                            let o = cx.uvar(offv);
+                            cx.brif(cx.icmp(IntCC::UnsignedLessThan, o, slen),
+                                    b.jseg, b.jpad);
+                            cx.at(b.jseg);
+                            cx.brif(cx.icmp(IntCC::Equal, cx.c(d.dk), cx.c(0)),
+                                    b.jsize, b.jdisp);
+                            cx.at(b.jdisp);
+                            cx.brif(cx.icmp(IntCC::Equal, cx.c(d.dk), cx.c(1)),
+                                    b.jsp, b.jlit);
+                            cx.at(b.jsize);
+                            cx.dvar(cev, slen);
+                            cx.dvar(nxv, slen);
+                            cx.br(b.jcopy);
+                            cx.at(b.jsp);
+                            let sptr = cx.ld(cx.sym("space"), 0);
+                            let pos = cx.call("rt_find",
+                                    &[saddr, slen, sptr, cx.c(1), o]).unwrap();
+                            cx.br(b.jsp_f);
+                            cx.at(b.jsp_f);
+                            let ism = cx.icmp(IntCC::Equal, pos, cx.c(-1));
+                            cx.dvar(cev, cx.sel(ism, slen, pos));
+                            cx.dvar(nxv, cx.sel(ism, slen, cx.iadd(pos, cx.c(1))));
+                            cx.br(b.jcopy);
+                            cx.at(b.jlit);
+                            let (dp, dl) = match d.lit {
+                                Some(li) => site_src(cx, &StrSrc::Lit(li),
+                                                     &vars, &strs),
+                                None => (cx.c(0), cx.c(0)),
+                            };
+                            cx.brif(cx.icmp(IntCC::Equal, dl, cx.c(0)),
+                                    b.jsize, b.jlit_f);
+                            cx.at(b.jlit_f);
+                            let pos2 = cx.call("rt_find",
+                                    &[saddr, slen, dp, dl, o]).unwrap();
+                            cx.br(b.jlit2);
+                            cx.at(b.jlit2);
+                            let ism2 = cx.icmp(IntCC::Equal, pos2, cx.c(-1));
+                            cx.dvar(cev, cx.sel(ism2, slen, pos2));
+                            cx.dvar(nxv, cx.sel(ism2, slen, cx.iadd(pos2, dl)));
+                            cx.br(b.jcopy);
+                            cx.at(b.jcopy);
+                            let o2 = cx.uvar(offv);
+                            let ce = cx.uvar(cev);
+                            let nx = cx.uvar(nxv);
+                            let seglen = cx.isub(ce, o2);
+                            let dlenv = cx.c(d.len);
+                            let m = cx.sel(cx.icmp(IntCC::UnsignedLessThan,
+                                                   seglen, dlenv),
+                                           seglen, dlenv);
+                            let daddr = cx.iadd(cx.sym("vars"), cx.c(d.off as i64));
+                            cx.call("rt_copy",
+                                    &[daddr, cx.iadd(saddr, o2), m]);
+                            cx.call("rt_pad",
+                                    &[cx.iadd(daddr, m), cx.isub(dlenv, m)]);
+                            cx.dvar(offv, nx);
+                            cx.dvar(cntv, cx.iadd(cx.uvar(cntv), cx.c(1)));
+                            cx.br(b.jnext);
+                            cx.at(b.jpad);
+                            let daddr = cx.iadd(cx.sym("vars"), cx.c(d.off as i64));
+                            cx.call("rt_pad", &[daddr, cx.c(d.len)]);
+                            cx.br(b.jnext);
+                            cx.at(b.jnext);
+                            if k + 1 < n_dests {
+                                cx.br(bs[k + 1].jtop);
+                            } else {
+                                cx.br(endblk);
+                            }
+                        }
+                        cx.at(endblk);
+                        if let Some(t) = tally {
+                            let cv = cx.uvar(cntv);
+                            cx.st(cx.sym("vars"), vars[t].off as i32,
+                                  cx.imul(cv, cx.c(100)));
+                        }
+                        cx.ret();
+                    })?;
+            }
+            Ins::InspectCount { v, tally, mode, target } => {
+                let v = *v; let tally = *tally; let mode = *mode;
+                let target = target.clone();
+                self.build_fn(&name, Linkage::Local, &Signature::new(isa::CallConv::WindowsFastcall),
+                    &gnames, &frels,
+                    &|cx: &mut Cx| {
+                        let (taddr, tlen) = site_src(cx, &target, &vars, &strs);
+                        let vaddr = cx.iadd(cx.sym("vars"),
+                                             cx.c(vars[v].off as i64));
+                        let vlen = cx.c(vars[v].len.max(0) as i64);
+                        let cntv = cx.var();
+                        cx.dvar(cntv, cx.c(0));
+                        match mode {
+                            0 => {
+                                let iv = cx.var();
+                                cx.dvar(iv, cx.c(0));
+                                let top = cx.blk();
+                                let hit = cx.blk();
+                                let done = cx.blk();
+                                cx.br(top);
+                                cx.at(top);
+                                let i = cx.uvar(iv);
+                                let pos = cx.call("rt_find",
+                                        &[vaddr, vlen, taddr, tlen, i]).unwrap();
+                                cx.brif(cx.icmp(IntCC::Equal, pos, cx.c(-1)),
+                                        done, hit);
+                                cx.at(hit);
+                                cx.dvar(cntv, cx.iadd(cx.uvar(cntv), cx.c(1)));
+                                cx.dvar(iv, cx.iadd(pos, tlen));
+                                cx.br(top);
+                                cx.at(done);
+                            }
+                            1 => {
+                                let iv = cx.var();
+                                cx.dvar(iv, cx.c(0));
+                                let top = cx.blk();
+                                let hit = cx.blk();
+                                let done = cx.blk();
+                                cx.br(top);
+                                cx.at(top);
+                                let i = cx.uvar(iv);
+                                let pos = cx.call("rt_find",
+                                        &[vaddr, vlen, taddr, tlen, i]).unwrap();
+                                cx.brif(cx.icmp(IntCC::Equal, pos, i),
+                                        hit, done);
+                                cx.at(hit);
+                                cx.dvar(cntv, cx.iadd(cx.uvar(cntv), cx.c(1)));
+                                cx.dvar(iv, cx.iadd(i, tlen));
+                                cx.br(top);
+                                cx.at(done);
+                            }
+                            _ => {
+                                let ev = cx.var();
+                                cx.dvar(ev, vlen);
+                                let top = cx.blk();
+                                let srch = cx.blk();
+                                let hit = cx.blk();
+                                let done = cx.blk();
+                                cx.br(top);
+                                cx.at(top);
+                                let e = cx.uvar(ev);
+                                cx.brif(cx.icmp(IntCC::UnsignedLessThan,
+                                                e, tlen), done, srch);
+                                cx.at(srch);
+                                let start = cx.isub(e, tlen);
+                                let pos = cx.call("rt_find",
+                                        &[vaddr, vlen, taddr, tlen, start])
+                                    .unwrap();
+                                cx.brif(cx.icmp(IntCC::Equal, pos, start),
+                                        hit, done);
+                                cx.at(hit);
+                                cx.dvar(cntv, cx.iadd(cx.uvar(cntv), cx.c(1)));
+                                cx.dvar(ev, start);
+                                cx.br(top);
+                                cx.at(done);
+                            }
+                        }
+                        let cv = cx.uvar(cntv);
+                        cx.st(cx.sym("vars"), vars[tally].off as i32,
+                              cx.imul(cv, cx.c(100)));
+                        cx.ret();
+                    })?;
+            }
+            Ins::InspectReplace { v, mode, from, to } => {
+                let v = *v; let mode = *mode;
+                let from = from.clone(); let to = to.clone();
+                let frels2: Vec<(&str, FuncId)> =
+                    vec![("rt_find", self.fids["rt_find"]),
+                         ("rt_copy", self.fids["rt_copy"]),
+                         ("rt_pad", self.fids["rt_pad"]),
+                         ("rt_format_num", self.fids["rt_format_num"])];
+                let gnames2 = ["vars", "strs", "tmpbuf", "scratch"];
+                self.build_fn(&name, Linkage::Local, &Signature::new(isa::CallConv::WindowsFastcall),
+                    &gnames2, &frels2,
+                    &|cx: &mut Cx| {
+                        let (faddr, flen) = site_src(cx, &from, &vars, &strs);
+                        let (taddr, tlen) = site_src(cx, &to, &vars, &strs);
+                        let vaddr = cx.iadd(cx.sym("vars"),
+                                             cx.c(vars[v].off as i64));
+                        let vlen = cx.c(vars[v].len.max(0) as i64);
+                        let ov = cx.var();
+                        cx.dvar(ov, cx.c(0));
+                        match mode {
+                            0 => {
+                                let iv = cx.var();
+                                cx.dvar(iv, cx.c(0));
+                                let top = cx.blk();
+                                let hit = cx.blk();
+                                let tail = cx.blk();
+                                let fin = cx.blk();
+                                cx.br(top);
+                                cx.at(top);
+                                let i = cx.uvar(iv);
+                                let pos = cx.call("rt_find",
+                                        &[vaddr, vlen, faddr, flen, i]).unwrap();
+                                cx.brif(cx.icmp(IntCC::Equal, pos, cx.c(-1)),
+                                        tail, hit);
+                                cx.at(hit);
+                                let n = cx.isub(pos, i);
+                                site_append(cx, ov, cx.iadd(vaddr, i), n);
+                                site_append(cx, ov, taddr, tlen);
+                                cx.dvar(iv, cx.iadd(pos, flen));
+                                cx.br(top);
+                                cx.at(tail);
+                                let i2 = cx.uvar(iv);
+                                let n2 = cx.isub(vlen, i2);
+                                site_append(cx, ov, cx.iadd(vaddr, i2), n2);
+                                cx.br(fin);
+                                cx.at(fin);
+                            }
+                            1 => {
+                                let iv = cx.var();
+                                let kv = cx.var();
+                                cx.dvar(iv, cx.c(0));
+                                cx.dvar(kv, cx.c(0));
+                                let top = cx.blk();
+                                let hit = cx.blk();
+                                let rest = cx.blk();
+                                let ktop = cx.blk();
+                                let kbody = cx.blk();
+                                let kdone = cx.blk();
+                                let fin = cx.blk();
+                                cx.br(top);
+                                cx.at(top);
+                                let i = cx.uvar(iv);
+                                let pos = cx.call("rt_find",
+                                        &[vaddr, vlen, faddr, flen, i]).unwrap();
+                                cx.brif(cx.icmp(IntCC::Equal, pos, i),
+                                        hit, rest);
+                                cx.at(hit);
+                                cx.dvar(kv, cx.iadd(cx.uvar(kv), cx.c(1)));
+                                cx.dvar(iv, cx.iadd(i, flen));
+                                cx.br(top);
+                                cx.at(rest);
+                                let jv = cx.var();
+                                cx.dvar(jv, cx.c(0));
+                                cx.br(ktop);
+                                cx.at(ktop);
+                                let j = cx.uvar(jv);
+                                let kvc = cx.uvar(kv);
+                                cx.brif(cx.icmp(IntCC::UnsignedLessThan,
+                                                j, kvc), kbody, kdone);
+                                cx.at(kbody);
+                                site_append(cx, ov, taddr, tlen);
+                                cx.dvar(jv, cx.iadd(j, cx.c(1)));
+                                cx.br(ktop);
+                                cx.at(kdone);
+                                let i3 = cx.uvar(iv);
+                                let n3 = cx.isub(vlen, i3);
+                                site_append(cx, ov, cx.iadd(vaddr, i3), n3);
+                                cx.br(fin);
+                                cx.at(fin);
+                            }
+                            _ => {
+                                let ev = cx.var();
+                                let cv = cx.var();
+                                cx.dvar(ev, vlen);
+                                cx.dvar(cv, cx.c(0));
+                                let top = cx.blk();
+                                let srch = cx.blk();
+                                let hit = cx.blk();
+                                let edone = cx.blk();
+                                let ktop = cx.blk();
+                                let kbody = cx.blk();
+                                let kdone = cx.blk();
+                                let fin = cx.blk();
+                                cx.br(top);
+                                cx.at(top);
+                                let e = cx.uvar(ev);
+                                cx.brif(cx.icmp(IntCC::UnsignedLessThan,
+                                                e, flen), edone, srch);
+                                cx.at(srch);
+                                let start = cx.isub(e, flen);
+                                let pos = cx.call("rt_find",
+                                        &[vaddr, vlen, faddr, flen, start])
+                                    .unwrap();
+                                cx.brif(cx.icmp(IntCC::Equal, pos, start),
+                                        hit, edone);
+                                cx.at(hit);
+                                cx.dvar(cv, cx.iadd(cx.uvar(cv), cx.c(1)));
+                                cx.dvar(ev, start);
+                                cx.br(top);
+                                cx.at(edone);
+                                let ee = cx.uvar(ev);
+                                site_append(cx, ov, vaddr, ee);
+                                let jv = cx.var();
+                                cx.dvar(jv, cx.c(0));
+                                cx.br(ktop);
+                                cx.at(ktop);
+                                let j = cx.uvar(jv);
+                                let cvc = cx.uvar(cv);
+                                cx.brif(cx.icmp(IntCC::UnsignedLessThan,
+                                                j, cvc), kbody, kdone);
+                                cx.at(kbody);
+                                site_append(cx, ov, taddr, tlen);
+                                cx.dvar(jv, cx.iadd(j, cx.c(1)));
+                                cx.br(ktop);
+                                cx.at(kdone);
+                                cx.br(fin);
+                                cx.at(fin);
+                            }
+                        }
+                        let o = cx.uvar(ov);
+                        let m = cx.sel(cx.icmp(IntCC::UnsignedLessThan,
+                                               o, vlen), o, vlen);
+                        cx.call("rt_copy", &[vaddr, cx.sym("scratch"), m]);
+                        cx.call("rt_pad",
+                                &[cx.iadd(vaddr, m), cx.isub(vlen, m)]);
+                        cx.ret();
+                    })?;
+            }
+            _ => return Err("emit_sites: unexpected instruction".into()),
+            }
+        }
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ main
+impl Nat {
+    // ------------------------------------------------------------ main
+    fn emit_main(&mut self, comp: &Compiled) -> Res<()> {
+        let vars = self.vars.clone();
+        let strs = self.strs.clone();
+        let n = comp.ins.len();
+        let snames: Vec<String> =
+            (0..self.sites.len()).map(|k| format!("__site_{}", k)).collect();
+        let mut frels: Vec<(&str, FuncId)> = Vec::new();
+        for (name, _, _) in HELPERS { frels.push((*name, self.fids[*name])); }
+        for (k, &(_, fid)) in self.sites.iter().enumerate() {
+            frels.push((snames[k].as_str(), fid));
+        }
+        frels.push(("getsh", self.f_getsh));
+        frels.push(("writefile", self.f_writefile));
+        frels.push(("createfile", self.f_createfile));
+        frels.push(("readfile", self.f_readfile));
+        frels.push(("closehandle", self.f_closehandle));
+        frels.push(("exit", self.f_exit));
+        let gnames = ["vars", "strs", "callstack", "sp", "outh", "errmsg", "scratch",
+                      "files", "nread", "written"];
+        let site_k: std::collections::HashMap<usize, usize> =
+            self.sites.iter().enumerate()
+                .map(|(k, (ii, _))| (*ii, k)).collect();
+        let mut sig = Signature::new(isa::CallConv::WindowsFastcall);
+        sig.returns.push(AbiParam::new(I64));
+        self.build_fn("cobol_main", Linkage::Export, &sig, &gnames, &frels,
+            &|cx: &mut Cx| {
+                // __outh = GetStdHandle(-11)
+                let h = cx.call("getsh", &[cx.c32(-11)]).unwrap();
+                cx.st(cx.sym("outh"), 0, h);
+                // one block per instruction, plus a final exit block
+                cx.blocks = (0..=n).map(|_| cx.blk()).collect();
+                cx.br(cx.blocks[0]);
+                for (i, ins) in comp.ins.iter().enumerate() {
+                    cx.at(cx.blocks[i]);
+                    let next = cx.blocks[i + 1];
+                    match ins {
+                        Ins::PushNum(v) => {
+                            let x = cx.c(*v);
+                            cx.push_num(x);
+                            cx.br(next);
+                        }
+                        Ins::PushStr(k) => {
+                            let (off, len) = strs[*k];
+                            let a = cx.iadd(cx.sym("strs"), cx.c(off as i64));
+                            cx.push_str(a, len);
+                            cx.br(next);
+                        }
+                        Ins::LoadVar(v) => {
+                            let sl = &vars[*v];
+                            let a = cx.iadd(cx.sym("vars"), cx.c(sl.off as i64));
+                            if sl.alnum {
+                                cx.push_str(a, sl.len);
+                            } else {
+                                let x = cx.ld(a, 0);
+                                cx.push_num(x);
+                            }
+                            cx.br(next);
+                        }
+                        Ins::StoreVar(v) => {
+                            let (val, sty) = cx.pop();
+                            let sl = &vars[*v];
+                            let dst = cx.iadd(cx.sym("vars"), cx.c(sl.off as i64));
+                            if sl.alnum {
+                                match sty {
+                                    StTy::Num => {
+                                        cx.call("rt_format_num",
+                                            &[dst, val,
+                                              cx.c(sl.dec as i64),
+                                              cx.c(sl.int as i64),
+                                              cx.c(sl.len as i64)]);
+                                    }
+                                    StTy::Str(slen) => {
+                                        let m = sl.len.min(slen);
+                                        if m > 0 {
+                                            cx.call("rt_copy",
+                                                &[dst, val, cx.c(m as i64)]);
+                                        }
+                                        if sl.len > m {
+                                            cx.call("rt_pad",
+                                                &[cx.iadd(dst, cx.c(m as i64)),
+                                                  cx.c((sl.len - m) as i64)]);
+                                        }
+                                    }
+                                }
+                            } else {
+                                match sty {
+                                    StTy::Num => {
+                                        cx.st(cx.sym("vars"), sl.off as i32, val);
+                                    }
+                                    StTy::Str(slen) => {
+                                        let x = cx.call("rt_parse_num",
+                                            &[val, cx.c(slen as i64)]).unwrap();
+                                        cx.st(cx.sym("vars"), sl.off as i32, x);
+                                    }
+                                }
+                            }
+                            cx.br(next);
+                        }
+                        Ins::LoadVarS(base, count) => {
+                            let (sv, _) = cx.pop();
+                            // subscript is 1-based, arrives scaled ×100
+                            let sub = cx.sdiv(sv, cx.c(100));
+                            // bounds check: 1..=count
+                            let lo = cx.icmp(IntCC::SignedLessThan, sub, cx.c(1));
+                            let hi =
+                                cx.icmp(IntCC::SignedGreaterThan, sub, cx.c(*count as i64));
+                            let bad = cx.bor(lo, hi);
+                            let okb = cx.blk();
+                            let errb = cx.blk();
+                            cx.brif(bad, errb, okb);
+                            cx.at(errb);
+                            cx.call("rt_err",
+                                &[cx.iadd(cx.sym("errmsg"), cx.c(0)),
+                                  cx.c(21)]);
+                            cx.retn(cx.c(1));
+                            cx.at(okb);
+                            let sl = &vars[*base];
+                            let stride = (vars[*base + 1].off - sl.off) as i64;
+                            let a = cx.iadd(
+                                cx.iadd(cx.sym("vars"), cx.c(sl.off as i64)),
+                                cx.imul(cx.isub(sub, cx.c(1)), cx.c(stride)));
+                            if sl.alnum {
+                                cx.push_str(a, sl.len);
+                            } else {
+                                let x = cx.ld(a, 0);
+                                cx.push_num(x);
+                            }
+                            cx.br(next);
+                        }
+                        Ins::StoreVarS(base, count) => {
+                            // stack order: [value, index] — index pushed last, so pop it first
+                            let (sv, _) = cx.pop();
+                            let (val, sty) = cx.pop();
+                            let sub = cx.sdiv(sv, cx.c(100));
+                            let lo = cx.icmp(IntCC::SignedLessThan, sub, cx.c(1));
+                            let hi =
+                                cx.icmp(IntCC::SignedGreaterThan, sub, cx.c(*count as i64));
+                            let bad = cx.bor(lo, hi);
+                            let okb = cx.blk();
+                            let errb = cx.blk();
+                            cx.brif(bad, errb, okb);
+                            cx.at(errb);
+                            cx.call("rt_err",
+                                &[cx.iadd(cx.sym("errmsg"), cx.c(0)),
+                                  cx.c(21)]);
+                            cx.retn(cx.c(1));
+                            cx.at(okb);
+                            let sl = &vars[*base];
+                            let stride = (vars[*base + 1].off - sl.off) as i64;
+                            let dst = cx.iadd(
+                                cx.iadd(cx.sym("vars"), cx.c(sl.off as i64)),
+                                cx.imul(cx.isub(sub, cx.c(1)), cx.c(stride)));
+                            if sl.alnum {
+                                match sty {
+                                    StTy::Num => {
+                                        cx.call("rt_format_num",
+                                            &[dst, val,
+                                              cx.c(sl.dec as i64),
+                                              cx.c(sl.int as i64),
+                                              cx.c(sl.len as i64)]);
+                                    }
+                                    StTy::Str(slen) => {
+                                        let m = sl.len.min(slen);
+                                        if m > 0 {
+                                            cx.call("rt_copy",
+                                                &[dst, val, cx.c(m as i64)]);
+                                        }
+                                        if sl.len > m {
+                                            cx.call("rt_pad",
+                                                &[cx.iadd(dst, cx.c(m as i64)),
+                                                  cx.c((sl.len - m) as i64)]);
+                                        }
+                                    }
+                                }
+                            } else {
+                                match sty {
+                                    StTy::Num => {
+                                        cx.st(dst, 0, val);
+                                    }
+                                    StTy::Str(slen) => {
+                                        let x = cx.call("rt_parse_num",
+                                            &[val, cx.c(slen as i64)]).unwrap();
+                                        cx.st(dst, 0, x);
+                                    }
+                                }
+                            }
+                            cx.br(next);
+                        }
+                        Ins::Add | Ins::Sub | Ins::Mul | Ins::Div => {
+                            let (b, _) = cx.pop();
+                            let (a, _) = cx.pop();
+                            match ins {
+                                Ins::Add => { let r = cx.iadd(a, b); cx.push_num(r); }
+                                Ins::Sub => { let r = cx.isub(a, b); cx.push_num(r); }
+                                Ins::Mul => {
+                                    let r = cx.sdiv(cx.imul(a, b), cx.c(100));
+                                    cx.push_num(r);
+                                }
+                                _ => {
+                                    // division by zero -> runtime error
+                                    let zb = cx.blk();
+                                    let db = cx.blk();
+                                    cx.brif(cx.icmp(IntCC::Equal, b, cx.c(0)),
+                                            zb, db);
+                                    cx.at(zb);
+                                    cx.call("rt_err",
+                                        &[cx.iadd(cx.sym("errmsg"), cx.c(0)),
+                                          cx.c(17)]); // "division by zero"
+                                    cx.retn(cx.c(1)); // never returns (ExitProcess)
+                                    cx.at(db);
+                                    let q = cx.sdiv(cx.imul(a, cx.c(100)), b);
+                                    cx.push_num(q);
+                                    cx.br(next);
+                                }
+                            }
+                            if !matches!(ins, Ins::Div) { cx.br(next); }
+                        }
+                        Ins::Cmp(op) => {
+                            let (b, tb) = cx.pop();
+                            let (a, ta) = cx.pop();
+                            let flag = match (ta, tb) {
+                                (StTy::Num, StTy::Num) => {
+                                    let cc = match op {
+                                        CmpOp::Eq => IntCC::Equal,
+                                        CmpOp::Ne => IntCC::NotEqual,
+                                        CmpOp::Lt => IntCC::SignedLessThan,
+                                        CmpOp::Le => IntCC::SignedLessThanOrEqual,
+                                        CmpOp::Gt => IntCC::SignedGreaterThan,
+                                        CmpOp::Ge => IntCC::SignedGreaterThanOrEqual,
+                                    };
+                                    cx.icmp(cc, a, b)
+                                }
+                                (StTy::Str(la), StTy::Str(lb)) => {
+                                    let r = cx.call("rt_str_cmp",
+                                        &[a, cx.c(la as i64),
+                                          b, cx.c(lb as i64)]).unwrap();
+                                    let cc = match op {
+                                        CmpOp::Eq => IntCC::Equal,
+                                        CmpOp::Ne => IntCC::NotEqual,
+                                        CmpOp::Lt => IntCC::SignedLessThan,
+                                        CmpOp::Le => IntCC::SignedLessThanOrEqual,
+                                        CmpOp::Gt => IntCC::SignedGreaterThan,
+                                        CmpOp::Ge => IntCC::SignedGreaterThanOrEqual,
+                                    };
+                                    cx.icmp(cc, r, cx.c(0))
+                                }
+                                _ => {
+                                    let eb = cx.blk();
+                                    cx.br(eb);
+                                    cx.at(eb);
+                                    cx.call("rt_err",
+                                        &[cx.iadd(cx.sym("errmsg"), cx.c(0)),
+                                          cx.c(24)]); // "type mismatch in comparison"
+                                    cx.br(next);
+                                    continue;
+                                }
+                            };
+                            cx.push_num(cx.sel(flag, cx.c(1), cx.c(0)));
+                            cx.br(next);
+                        }
+                        Ins::Jmp(t) => {
+                            cx.br(cx.blocks[*t]);
+                        }
+                        Ins::JmpT(t) => {
+                            let (v, _) = cx.pop();
+                            let nz = cx.icmp(IntCC::NotEqual, v, cx.c(0));
+                            cx.brif(nz, cx.blocks[*t], next);
+                        }
+                        Ins::JmpF(t) => {
+                            let (v, _) = cx.pop();
+                            let z = cx.icmp(IntCC::Equal, v, cx.c(0));
+                            cx.brif(z, cx.blocks[*t], next);
+                        }
+                        Ins::LAnd | Ins::LOr => {
+                            let is_and = matches!(comp.ins[i], Ins::LAnd);
+                            let (b, _) = cx.pop();
+                            let (a, _) = cx.pop();
+                            let za = cx.icmp(IntCC::Equal, a, cx.c(0));
+                            let zb = cx.icmp(IntCC::Equal, b, cx.c(0));
+                            // AND is false if either side is false; OR is
+                            // false only if both sides are false
+                            let comb = if is_and { cx.bor(za, zb) } else { cx.band(za, zb) };
+                            cx.push_num(cx.sel(comb, cx.c(0), cx.c(1)));
+                            cx.br(next);
+                        }
+                        Ins::FnLen => {
+                            let (_, ty) = cx.pop();
+                            match ty {
+                                StTy::Str(n) => {
+                                    // LENGTH is a numeric result: scale ×100
+                                    cx.push_num(cx.c(n as i64 * 100));
+                                    cx.br(next);
+                                }
+                                StTy::Num => {
+                                    // type error at runtime: exit(1), same
+                                    // pattern as division by zero
+                                    cx.call("rt_err",
+                                        &[cx.iadd(cx.sym("errmsg"), cx.c(0)),
+                                          cx.c(17)]);
+                                    cx.retn(cx.c(1));
+                                }
+                            }
+                        }
+                        Ins::FnInt => {
+                            let (a, ty) = cx.pop();
+                            match ty {
+                                StTy::Num => {
+                                    let q = cx.imul(cx.sdiv(a, cx.c(100)), cx.c(100));
+                                    cx.push_num(q);
+                                    cx.br(next);
+                                }
+                                StTy::Str(_) => {
+                                    cx.call("rt_err",
+                                        &[cx.iadd(cx.sym("errmsg"), cx.c(0)),
+                                          cx.c(17)]);
+                                    cx.retn(cx.c(1));
+                                }
+                            }
+                        }
+                        Ins::FnMax | Ins::FnMin => {
+                            let (b, _) = cx.pop();
+                            let (a, _) = cx.pop();
+                            let gt = cx.icmp(IntCC::SignedGreaterThan, a, b);
+                            let r = if matches!(comp.ins[i], Ins::FnMax) {
+                                cx.sel(gt, a, b)
+                            } else {
+                                cx.sel(gt, b, a)
+                            };
+                            cx.push_num(r);
+                            cx.br(next);
+                        }
+                        Ins::Call(t) => {
+                            // shadow call stack: push return address
+                            let sp = cx.ld(cx.sym("sp"), 0);
+                            let addr = cx.iadd(cx.sym("callstack"),
+                                               cx.imul(sp, cx.c(8)));
+                            cx.st(addr, 0, cx.c((i + 1) as i64));
+                            cx.st(cx.sym("sp"), 0, cx.iadd(sp, cx.c(1)));
+                            cx.br(cx.blocks[*t]);
+                        }
+                        Ins::Ret => {
+                            let sp = cx.ld(cx.sym("sp"), 0);
+                            let rb = cx.blk();
+                            cx.brif(cx.icmp(IntCC::Equal, sp, cx.c(0)),
+                                    next, rb);
+                            cx.at(rb);
+                            let sp2 = cx.isub(sp, cx.c(1));
+                            cx.st(cx.sym("sp"), 0, sp2);
+                            let addr = cx.iadd(cx.sym("callstack"),
+                                               cx.imul(sp2, cx.c(8)));
+                            let saved = cx.ld(addr, 0);
+                            cx.ret_dispatch(saved, cx.blocks[n]);
+                        }
+                        Ins::DisplayVar(v) => {
+                            let sl = &vars[*v];
+                            let a = cx.iadd(cx.sym("vars"), cx.c(sl.off as i64));
+                            if sl.alnum {
+                                cx.call("rt_print_trim",
+                                        &[a, cx.c(sl.len as i64)]);
+                            } else {
+                                let x = cx.ld(a, 0);
+                                let sc = cx.sym("scratch");
+                                let len = cx.call("rt_format_num",
+                                        &[sc, x, cx.c(sl.dec as i64),
+                                         cx.c(sl.int as i64), cx.c(65536)]).unwrap();
+                                cx.call("rt_print_bytes", &[sc, len]);
+                            }
+                            cx.br(next);
+                        }
+                        Ins::DisplayStr(k) => {
+                            let (off, len) = strs[*k];
+                            let a = cx.iadd(cx.sym("strs"), cx.c(off as i64));
+                            cx.call("rt_print_bytes", &[a, cx.c(len as i64)]);
+                            cx.br(next);
+                        }
+                        Ins::DisplayNum(v) => {
+                            cx.call("rt_print_scaled", &[cx.c(*v)]);
+                            cx.br(next);
+                        }
+                        Ins::Newline => {
+                            cx.call("rt_putc", &[cx.c(10)]);
+                            cx.call("rt_flush", &[]);
+                            cx.br(next);
+                        }
+                        Ins::Halt => {
+                            cx.br(cx.blocks[n]);
+                        }
+                        Ins::Cond88(ci) => {
+                            let d = &comp.cond88[*ci];
+                            if d.any {
+                                cx.push_num(cx.c(1));
+                            } else if let Some(si) = d.sval {
+                                let sl = &vars[d.parent];
+                                let a = cx.iadd(cx.sym("vars"),
+                                                cx.c(sl.off as i64));
+                                let (soff, slen) = strs[si];
+                                let b = cx.iadd(cx.sym("strs"),
+                                                cx.c(soff as i64));
+                                let r = cx.call("rt_str_cmp",
+                                    &[a, cx.c(sl.len as i64),
+                                      b, cx.c(slen as i64)]).unwrap();
+                                let eq = cx.icmp(IntCC::Equal, r, cx.c(0));
+                                cx.push_num(cx.sel(eq, cx.c(1), cx.c(0)));
+                            } else {
+                                let sl = &vars[d.parent];
+                                let x = cx.ld(cx.sym("vars"), sl.off as i32);
+                                let ge = cx.icmp(
+                                    IntCC::SignedGreaterThanOrEqual,
+                                    x, cx.c(d.lo));
+                                let le = cx.icmp(
+                                    IntCC::SignedLessThanOrEqual,
+                                    x, cx.c(d.hi));
+                                let both = cx.band(ge, le);
+                                cx.push_num(cx.sel(both, cx.c(1), cx.c(0)));
+                            }
+                            cx.br(next);
+                        }
+                        Ins::OpenFile { name, fidx, mode, st } => {
+                            let (off, len) = strs[*name];
+                            let fname = cx.iadd(cx.sym("strs"), cx.c(off as i64));
+                            let access = if *mode == 0 {
+                                cx.c32(0x8000_0000u32 as i32) // GENERIC_READ
+                            } else {
+                                cx.c32(0x4000_0000u32 as i32) // GENERIC_WRITE
+                            };
+                            let share = cx.c32(if *mode == 0 { 1 } else { 0 });
+                            // OPEN_EXISTING(3) for input, CREATE_ALWAYS(2) for output
+                            let disp = cx.c32(if *mode == 0 { 3 } else { 2 });
+                            let nul = cx.c(0);
+                            let h = cx.call("createfile",
+                                &[fname, access, share, nul, disp, cx.c32(0), nul])
+                                .unwrap();
+                            let sa = if *st != NO_STATUS {
+                                let sl = &vars[*st];
+                                Some(cx.iadd(cx.sym("vars"), cx.c(sl.off as i64)))
+                            } else { None };
+                            let bad = cx.icmp(IntCC::Equal, h, cx.c(-1));
+                            let okb = cx.blk();
+                            let errb = cx.blk();
+                            let doneb = cx.blk();
+                            cx.brif(bad, errb, okb);
+                            cx.at(errb);
+                            match sa {
+                                // STATUS area present: record "35" (not found)
+                                Some(a) => cx.st2(a, b'3', b'5'),
+                                // otherwise report the file name and exit(1)
+                                None => { cx.call("rt_err", &[fname, cx.c(len as i64)]); }
+                            }
+                            cx.br(doneb);
+                            cx.at(okb);
+                            if let Some(a) = sa { cx.st2(a, b'0', b'0'); }
+                            cx.st(cx.sym("files"), (*fidx * 8) as i32, h);
+                            cx.br(doneb);
+                            cx.at(doneb);
+                            cx.br(next);
+                        }
+                        Ins::WriteRec { fidx, rec, len, st } => {
+                            let sl = &vars[*rec];
+                            let addr = cx.iadd(cx.sym("vars"), cx.c(sl.off as i64));
+                            let h = cx.ld(cx.sym("files"), (*fidx * 8) as i32);
+                            let n32 = cx.ireduce(I32, cx.c(*len as i64));
+                            let okv = cx.call("writefile",
+                                &[h, addr, n32, cx.sym("written"), cx.c(0)]);
+                            if *st != NO_STATUS {
+                                let sls = &vars[*st];
+                                let a = cx.iadd(cx.sym("vars"), cx.c(sls.off as i64));
+                                // handle 0/-1 (never opened) -> "35";
+                                // WriteFile returning FALSE -> "30"; else "00"
+                                let badh = cx.bor(
+                                    cx.icmp(IntCC::Equal, h, cx.c(0)),
+                                    cx.icmp(IntCC::Equal, h, cx.c(-1)));
+                                let wok = match okv {
+                                    Some(v) => cx.icmp(IntCC::NotEqual, v, cx.c32(0)),
+                                    None => cx.c(1),
+                                };
+                                let okb = cx.blk();
+                                let b35b = cx.blk();
+                                let doneb = cx.blk();
+                                cx.brif(badh, b35b, okb);
+                                cx.at(okb);
+                                let failb = cx.blk();
+                                cx.brif(wok, doneb, failb);
+                                cx.at(failb);
+                                cx.st2(a, b'3', b'0');
+                                cx.br(doneb);
+                                cx.at(b35b);
+                                cx.st2(a, b'3', b'5');
+                                cx.br(doneb);
+                                cx.at(doneb);
+                            }
+                            cx.br(next);
+                        }
+                        Ins::ReadRec { fidx, rec, len, st } => {
+                            let sl = &vars[*rec];
+                            let addr = cx.iadd(cx.sym("vars"), cx.c(sl.off as i64));
+                            let h = cx.ld(cx.sym("files"), (*fidx * 8) as i32);
+                            let n32 = cx.ireduce(I32, cx.c(*len as i64));
+                            cx.st(cx.sym("nread"), 0, cx.c(0));
+                            let okv = cx.call("readfile",
+                                &[h, addr, n32, cx.sym("nread"), cx.c(0)]);
+                            let got = cx.ld(cx.sym("nread"), 0);
+                            let eof = cx.icmp(IntCC::Equal, got, cx.c(0));
+                            // success flag for the AT END branch
+                            let nok = match okv {
+                                Some(v) => cx.icmp(IntCC::Equal, v, cx.c32(0)),
+                                None => cx.c(0),
+                            };
+                            let badh = cx.bor(
+                                cx.icmp(IntCC::Equal, h, cx.c(0)),
+                                cx.icmp(IntCC::Equal, h, cx.c(-1)));
+                            let fail = cx.bor(badh, nok);
+                            // AT END branch flag: 1 = record read, 0 = eof/error
+                            cx.push_num(cx.sel(eof, cx.c(0), cx.c(1)));
+                            if *st != NO_STATUS {
+                                let sls = &vars[*st];
+                                let a = cx.iadd(cx.sym("vars"), cx.c(sls.off as i64));
+                                // fail -> handle bad? "35" : read error "30";
+                                // ok but 0 bytes -> "10" (end of file); else "00"
+                                let okb = cx.blk();
+                                let failb = cx.blk();
+                                let b35b = cx.blk();
+                                let b30b = cx.blk();
+                                let eob = cx.blk();
+                                let doneb = cx.blk();
+                                cx.brif(fail, failb, okb);
+                                cx.at(okb);
+                                cx.brif(eof, eob, doneb);
+                                cx.at(eob);
+                                cx.st2(a, b'1', b'0');
+                                cx.br(doneb);
+                                cx.at(failb);
+                                cx.brif(badh, b35b, b30b);
+                                cx.at(b35b);
+                                cx.st2(a, b'3', b'5');
+                                cx.br(doneb);
+                                cx.at(b30b);
+                                cx.st2(a, b'3', b'0');
+                                cx.br(doneb);
+                                cx.at(doneb);
+                            }
+                            cx.br(next);
+                        }
+                        Ins::CloseFile { fidx } => {
+                            let h = cx.ld(cx.sym("files"), (*fidx * 8) as i32);
+                            cx.call("closehandle", &[h]);
+                            cx.st(cx.sym("files"), (*fidx * 8) as i32, cx.c(0));
+                            cx.br(next);
+                        }
+                        Ins::StrCat { .. } | Ins::StrSplit { .. }
+                        | Ins::InspectCount { .. } | Ins::InspectReplace { .. } => {
+                            let k = site_k[&i];
+                            let sname = format!("__site_{}", k);
+                            cx.call(&sname, &[]);
+                            cx.br(next);
+                        }
+                    }
+                }
+                // final block: flush and return 0
+                cx.at(cx.blocks[n]);
+                cx.call("rt_flush", &[]);
+                cx.retn(cx.c(0));
+            })?;
+        Ok(())
+    }
+}

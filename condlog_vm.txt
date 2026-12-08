@@ -1,0 +1,10 @@
+compiled CONDLOG (4 data items, 1 paragraphs, 119 instructions)
+and-true
+or-true
+precedence: AND binds tighter than OR
+not-true
+paren-and
+paren-not
+paren-or
+A after until: 10
+flag: N

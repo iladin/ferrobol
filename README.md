@@ -1,0 +1,146 @@
+# cobolc — a COBOL compiler in Rust
+
+A single-crate, zero-dependency compiler for a practical subset of
+COBOL. It has **two backends**:
+
+```
+source (.cbl) -> lexer -> recursive-descent parser -> semantic pass
+              -> codegen (stack bytecode)
+                  |-> built-in VM runtime            (cobolc prog.cbl)
+                  |-> Cranelift IR -> COFF -> .exe   (cobolc prog.cbl --native)
+```
+
+## Usage
+
+```
+cobolc prog.cbl             # compile to bytecode and run on the VM
+cobolc prog.cbl --asm       # compile and disassemble the bytecode
+cobolc prog.cbl --native    # compile to a native x64 .exe and run it
+```
+
+`--native` writes `<prog>.obj` and `<prog>.exe` next to the source and
+runs the executable. The native path uses Cranelift to emit machine
+code and links it with the Rust toolchain's bundled `lld-link` against
+the self-contained `libkernel32` import library — the resulting `.exe`
+is a standalone PE64 binary that needs no runtime of any kind.
+
+## Build
+
+```
+cargo build --release       # binary at target/release/cobolc
+```
+
+## Supported COBOL subset
+
+**Divisions:** IDENTIFICATION DIVISION (PROGRAM-ID), DATA DIVISION
+(WORKING-STORAGE SECTION, optional FILE SECTION with `FD` entries),
+PROCEDURE DIVISION.
+
+**Data:** `PIC X(n)` (alphanumeric), `PIC 9(n)`, `PIC 9(n)V99`,
+`99V99` (fixed-point decimals), `VALUE` clauses (literals or other
+variables), and `88`-level condition names (`VALUE n`, `VALUE n THRU m`,
+`VALUE "literal"`). Alphanumerics are space-padded to fixed length and
+right-trimmed on display; numerics are zero-padded per the PIC and
+stored as exact i64 fixed-point scaled by 100.
+
+**Statements:**
+- `DISPLAY` (strings, variables, numbers; multiple items per line)
+- `MOVE x TO y` (with type coercion both ways)
+- `ADD a b TO c`, `SUBTRACT a b FROM c` (multiple operands, literals),
+  and the `GIVING` forms: `ADD a b GIVING c` (c = a + b),
+  `ADD a TO b GIVING c` (c = a + b, b unchanged),
+  `SUBTRACT a FROM b GIVING c` (c = b − a)
+- `COMPUTE x = a + b * (c - d) / e` (parens, unary minus, exact decimals)
+- Intrinsic functions in COMPUTE expressions: `LENGTH(x)`, `INTEGER(x)`, `MAX(a,b,...)`, `MIN(a,b,...)`, `SUM(a,b,...)`, `MEAN(a,b,...)` (results truncated, consistent with `/`)
+- `OCCURS n TIMES` tables with runtime subscripts: `ELEM(I)` reads and
+  `COMPUTE ELEM(I) = ...` writes, bounds-checked (1..=n) on both backends
+- `IF / ELSE / END-IF`, including `IS EQUAL TO`, `IS GREATER THAN`,
+  `NOT`, 88-level condition names, and compound conditions with
+  `AND` / `OR` / parentheses (`IF (A > B) AND (C < D) OR NOT (...)`;
+  AND binds tighter than OR, as in COBOL)
+- `PERFORM para`, `PERFORM n TIMES`, `PERFORM ... UNTIL cond`
+- `GO TO para`, `GOBACK`, `STOP RUN`, `CONTINUE` / `NEXT SENTENCE`,
+  paragraphs with fall-through
+- `EVALUATE v WHEN ... ALSO ... WHEN OTHER END-EVALUATE`
+- `STRING a DELIMITED BY SIZE b DELIMITED BY SPACE "c" INTO dst`
+- `UNSTRING src DELIMITED BY "," INTO w1 w2 w3 ... TALLYING cnt`
+- `INSPECT v TALLYING n FOR ALL "x"` and
+  `INSPECT v REPLACING ALL "x" BY "y"`
+- File I/O: `OPEN INPUT f`, `OPEN OUTPUT f`, `WRITE rec`,
+  `READ f INTO rec AT END ...`, `CLOSE f`, with `FD f STATUS IS area`
+  two-character FILE STATUS (`00` ok, `10` end-of-file, `35` file not
+  found / already open, `30` open failed)
+
+**Case:** keywords and identifiers are case-insensitive (upper-cased).
+
+## Optimizer
+
+A constant-folding pass runs before codegen on both backends: runs of
+literal operands are folded with their arithmetic ops, cascading over
+whole chains (`2 * 3 + 4 * 5 - 10 / 2` compiles to a single constant
+push). Jump and call targets are remapped; division by zero is never
+folded so its runtime check is preserved.
+
+## Semantics notes
+
+- Decimals are exact: `VALUE 37.50` * `VALUE 25.00` = `937.50`, no
+  floating-point rounding. Division by zero is a runtime error.
+- `PERFORM para` pushes a return address; the paragraph's final `Ret`
+  pops it (or halts/falls through when the call stack is empty), which
+  mirrors COBOL's fall-through paragraph behavior.
+- Runtime errors (type mismatches, div-by-zero, unknown identifiers)
+  are reported as `runtime error: ...` with exit code 1. Parse and lex
+  errors carry the source line: `parse error: line 10: unknown
+  statement 'THIS'`.
+- The VM and the native backend produce **byte-identical output** for
+  every program in the test suite.
+
+- Files are plain fixed-length-record files named after their `FD`:
+  `OPEN OUTPUT` creates/truncates, `OPEN INPUT` requires the file to
+  exist, records are written and read as raw `len`-byte buffers, and
+  `AT END` fires when a read hits end-of-file. The native backend
+  talks to Win32 `CreateFileA` / `ReadFile` / `WriteFile` /
+  `CloseHandle`; the VM uses `std::fs`.
+- **FILE STATUS:** `FD name STATUS IS area.` names a two-character
+  area (`PIC X(2)`) that receives the I/O code instead of the runtime
+  aborting: `00` success, `10` end-of-file on read, `35` file not
+  found (or not open), `30` other I/O error. Without a STATUS area a
+  failed open still aborts (VM prints the OS error, native exits 1).
+  `fstat.cbl` exercises every code path on both backends.
+
+## Performance
+
+`bench.cbl` runs a 10,000,000-iteration loop (`ADD` + `COMPUTE`):
+
+| | wall time per run | per iteration |
+|---|---|---|
+| bytecode VM | ~320 ms | ~32 ns |
+| native exe (Cranelift) | ~36 ms | ~4 ns |
+
+The native backend is roughly 10x faster end-to-end (both numbers
+include process startup). `cobolc --native` compiles and links a
+standalone PE executable in ~80 ms with no MSVC or MinGW installation
+— it uses `rust-lld` and a self-contained kernel32 import library
+from the Rust GNU toolchain.
+
+## Files
+
+- `src/lexer.rs`, `src/parser.rs`, `src/ast.rs` — front end
+- `src/bytecode.rs` — stack-bytecode codegen + disassembler
+- `src/vm.rs` — bytecode VM runtime
+- `src/native.rs` — Cranelift native backend (x64 Windows, COFF + lld-link)
+- `src/main.rs` — CLI driver
+- `demo.cbl` — payroll demo (arithmetic, loops, conditionals)
+- `filedemo.cbl`, `tf1.cbl`, `twm.cbl`, `torg.cbl`, `fstat.cbl` — file
+  I/O demos (round-trip, minimal write, two-file copy, FD clause
+  tolerance, FILE STATUS codes)
+- `bench.cbl` — VM-vs-native benchmark (10M-iteration loop)
+- `t.cbl`, `t2.cbl`, `t3.cbl`, `t4.cbl`, `t5.cbl`, `t88.cbl`, `ks.cbl`,
+  `neg.cbl`, `sc.cbl`, `stress.cbl`, `giving.cbl` (GIVING arithmetic
+  forms), `condlog.cbl` (AND/OR/NOT conditions), `nullsent.cbl`
+  (NEXT SENTENCE) — feature tests
+- `scripts/run_tests.sh` — regression runner: every `*.cbl` through
+  both backends, diffed against saved `*_vm.txt` / `*_nat2.txt`
+  outputs; saves references for new programs automatically
+- `scripts/badline.cbl` — intentionally broken program used to check
+  that parse errors report source line numbers

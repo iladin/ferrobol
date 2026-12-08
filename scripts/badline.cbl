@@ -1,0 +1,10 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. BADLINE.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 X PIC X(5) VALUE "ABC".
+       01 Y PIC X(5).
+       PROCEDURE DIVISION.
+           MOVE X TO Y
+           STOP RUN.
+           THIS IS NOT A STATEMENT

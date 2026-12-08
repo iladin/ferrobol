@@ -1,0 +1,5 @@
+compiled NEG (3 data items, 3 paragraphs, 27 instructions)
+X = -100.00
+Z = -200.00
+in outer
+in inner

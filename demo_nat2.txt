@@ -1,0 +1,16 @@
+compiled PAYROLL (10 data items, 1 paragraphs, 79 instructions)
+=== PAYROLL DEMO ===
+Employee: ADA LOVELACE
+GROSS PAY = 00937.50
+After bonus: 01187.50
+Status: BELOW THRESHOLD
+Net pay: 00687.50
+iteration 001
+iteration 002
+iteration 003
+iteration 004
+iteration 005
+OT hours: 002.50
+OT hours: 005.00
+OT hours: 007.50
+Overtime pay (1.5x): 00281.25

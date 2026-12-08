@@ -1,0 +1,178 @@
+// ============================== AST ==============================
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CmpOp { Eq, Ne, Lt, Le, Gt, Ge }
+
+#[derive(Debug, Clone)]
+pub enum Item {
+    Num(i64),
+    Str(String),
+    Var(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum Expr {
+    Num(i64),
+    Var(String),
+    Bin { op: char, lhs: Box<Expr>, rhs: Box<Expr> },
+    /// Intrinsic function call: LENGTH, INTEGER, MAX, MIN, SUM, MEAN
+    Call { name: String, args: Vec<Expr> },
+    /// `NAME(index)` — subscripted reference into an OCCURS table (1-based)
+    Subscript { name: String, index: Box<Expr> },
+}
+
+#[derive(Debug, Clone)]
+pub enum Operand { Num(i64), Var(String) }
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // some variant fields (e.g. MULTIPLY/DIVIDE `by`) are
+                    // parsed for completeness but not yet consumed
+pub enum Stmt {
+    Display(Vec<Item>),
+    Move { src: Item, dst: String },
+    /// `base` is the TO/FROM operand (None for a bare GIVING form, which
+    /// seeds from zero); `into` is the destination (the GIVING target when
+    /// present, else `base`).
+    Add { operands: Vec<Operand>, base: Option<String>, into: String },
+    Subtract { operands: Vec<Operand>, base: Option<String>, into: String },
+    Compute { var: String, sub: Option<Expr>, expr: Expr },
+    Multiply { a: Operand, b: Operand, by: bool, giving: Option<String> },
+    Divide { a: Operand, b: Operand, by: bool, giving: Option<String> },
+    If { cond: Cond, then_body: Vec<Stmt>, else_body: Vec<Stmt> },
+    PerformPara(String),
+    PerformTimes { count: i64, body: Vec<Stmt> },
+    PerformUntil { cond: Cond, body: Vec<Stmt> },
+    Evaluate { subject: Option<Item>, whens: Vec<(EvalWhen, Vec<Stmt>)>, other: Vec<Stmt> },
+    StringConcat { parts: Vec<StringPart>, into: String },
+    Unstring {
+        src: Item,
+        default_delim: Option<Delim>,
+        dests: Vec<(String, Option<Delim>)>,
+        tally: Option<String>,
+    },
+    Inspect { v: String, tally: Option<InspectFor>, replace: Option<InspectReplace> },
+    GoTo(String),
+    GoBack,
+    StopRun,
+    Continue,
+    Exit,
+    // ---- file I/O ----
+    Open { file: String, mode: FileMode },
+    Write { record: String },
+    Read { file: String, into: String, at_end: Vec<Stmt> },
+    Close { file: String },
+}
+
+/// File access mode for OPEN.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FileMode {
+    Input,
+    Output,
+}
+
+/// A FILE SECTION entry: `FD name.` with its 01-level record area.
+#[derive(Debug, Clone)]
+pub struct FileDecl {
+    pub name: String,
+    pub record: String,
+    /// Optional `STATUS IS var` area (two characters) receiving I/O codes.
+    pub status: Option<String>,
+}
+
+/// A condition: either a relational comparison, a bare truth test
+/// (88-level condition name, or a numeric/string literal), or an
+/// AND/OR combination of those.
+#[derive(Debug, Clone)]
+pub enum Cond {
+    Cmp { lhs: Item, op: CmpOp, rhs: Item },
+    Test { item: Item, not: bool },
+    And(Box<Cond>, Box<Cond>),
+    Or(Box<Cond>, Box<Cond>),
+    /// Logical negation (from `NOT (...)` or `NOT` before a simple cond).
+    Not(Box<Cond>),
+}
+
+/// The selector part of one WHEN clause of an EVALUATE.
+#[derive(Debug, Clone)]
+pub enum EvalWhen {
+    /// `EVALUATE TRUE WHEN a > 1 AND b < 5` — conjunction of comparisons.
+    Cond { pairs: Vec<(bool, Item, CmpOp, Item)> },
+    /// `EVALUATE x WHEN 1, 2, "A"` — equality against any listed value.
+    Values { items: Vec<Item> },
+    /// `EVALUATE TRUE WHEN IS-OK AND NOT IS-BAD` — condition-name tests.
+    Test { items: Vec<(Item, bool)> },
+}
+
+/// Delimiter for STRING / UNSTRING.
+#[derive(Debug, Clone)]
+pub enum Delim {
+    Size,
+    Space,
+    Lit(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct StringPart {
+    pub src: Item,
+    pub delim: Option<Delim>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InspectMode {
+    All,
+    Leading,
+    Trailing,
+}
+
+#[derive(Debug, Clone)]
+pub enum InspectTarget {
+    Lit(String),
+    Spaces,
+}
+
+#[derive(Debug, Clone)]
+pub struct InspectFor {
+    pub var: String,
+    pub mode: InspectMode,
+    pub target: InspectTarget,
+}
+
+#[derive(Debug, Clone)]
+pub struct InspectReplace {
+    pub mode: InspectMode,
+    pub from: String,
+    pub to: String,
+}
+
+/// Spec of an 88-level condition name: `VALUE n`, `VALUE lo THRU hi`,
+/// `VALUE ANY`, or `VALUE "str"`.
+#[derive(Debug, Clone)]
+pub struct Cond88Spec {
+    pub any: bool,
+    pub lo: Option<i64>,
+    pub hi: Option<i64>,
+    pub sval: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // `level` is parsed for structure but not read downstream
+pub struct DataItem {
+    pub name: String,
+    pub level: u8,
+    pub alnum: bool,
+    pub int_digits: i32,
+    pub dec_digits: i32,
+    pub len: i32, // total characters (for X fields)
+    pub value: Option<Item>,
+    pub cond88: Option<Cond88Spec>, // set when level == 88
+    pub occurs: i32, // OCCURS n TIMES (1 = plain item)
+}
+
+#[derive(Debug)]
+pub struct Program {
+    pub program_id: String,
+    pub data: Vec<DataItem>,
+    pub files: Vec<FileDecl>,
+    pub paragraphs: Vec<(String, Vec<Stmt>)>,
+}
+
