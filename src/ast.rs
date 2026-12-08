@@ -8,8 +8,8 @@ pub enum Item {
     Num(i64),
     Str(String),
     Var(String),
-    /// `NAME(index)` — subscripted reference into an OCCURS table
-    Sub(String, Box<Expr>),
+    /// `NAME(i)` / `NAME(i,j)` — subscripted reference into an OCCURS table
+    Sub(String, Vec<Expr>),
 }
 
 #[derive(Debug, Clone)]
@@ -20,7 +20,7 @@ pub enum Expr {
     /// Intrinsic function call: LENGTH, INTEGER, MAX, MIN, SUM, MEAN
     Call { name: String, args: Vec<Expr> },
     /// `NAME(index)` — subscripted reference into an OCCURS table (1-based)
-    Subscript { name: String, index: Box<Expr> },
+    Subscript { name: String, indexes: Vec<Expr> },
 }
 
 #[derive(Debug, Clone)]
@@ -31,13 +31,13 @@ pub enum Operand { Num(i64), Var(String) }
                     // parsed for completeness but not yet consumed
 pub enum Stmt {
     Display(Vec<Item>),
-    Move { src: Item, dst: String, sub: Option<Expr> },
+    Move { src: Item, dst: String, sub: Option<Vec<Expr>> },
     /// `base` is the TO/FROM operand (None for a bare GIVING form, which
     /// seeds from zero); `into` is the destination (the GIVING target when
     /// present, else `base`).
     Add { operands: Vec<Operand>, base: Option<String>, into: String },
     Subtract { operands: Vec<Operand>, base: Option<String>, into: String },
-    Compute { var: String, sub: Option<Expr>, expr: Expr },
+    Compute { var: String, sub: Option<Vec<Expr>>, expr: Expr },
     Multiply { a: Operand, b: Operand, by: bool, giving: Option<String> },
     Divide { a: Operand, b: Operand, by: bool, giving: Option<String> },
     If { cond: Cond, then_body: Vec<Stmt>, else_body: Vec<Stmt> },
@@ -167,7 +167,7 @@ pub struct DataItem {
     pub len: i32, // total characters (for X fields)
     pub value: Option<Item>,
     pub cond88: Option<Cond88Spec>, // set when level == 88
-    pub occurs: i32, // OCCURS n TIMES (1 = plain item)
+    pub occurs: Vec<i32>, // OCCURS dimensions (empty = plain item; several = nested table)
     pub odo: Option<String>, // DEPENDING ON var name (None = fixed-length table)
 }
 

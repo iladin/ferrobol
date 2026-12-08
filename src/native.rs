@@ -1994,6 +1994,12 @@ impl Nat {
                         Ins::Halt => {
                             cx.br(cx.blocks[n]);
                         }
+                        Ins::Raise(i) => {
+                            cx.call("rt_err",
+                                &[cx.iadd(cx.sym("strs"), cx.c(strs[*i].0 as i64)),
+                                  cx.c(strs[*i].1 as i64)]);
+                            cx.retn(cx.c(1));
+                        }
                         Ins::Cond88(ci) => {
                             let d = &comp.cond88[*ci];
                             if d.any {

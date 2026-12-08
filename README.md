@@ -55,6 +55,10 @@ stored as exact i64 fixed-point scaled by 100.
 - `OCCURS n TIMES` tables with runtime subscripts: `ELEM(I)` reads
   (`DISPLAY T(I)`, `MOVE T(I) TO X`), and `COMPUTE ELEM(I) = ...` /
   `MOVE ... TO ELEM(I)` write, bounds-checked (1..=n) on both backends
+- Nested (multi-dimensional) tables: `GRID PIC 9(2) OCCURS 3 TIMES
+  OCCURS 4 TIMES` with `GRID(I,J)` or `GRID(I)(J)` access anywhere a
+  subscripted item is allowed; every subscript is bounds-checked against
+  its own dimension (`subscript out of range` runtime error otherwise).
 - `IF / ELSE / END-IF`, including `IS EQUAL TO`, `IS GREATER THAN`,
   `NOT`, 88-level condition names, and compound conditions with
   `AND` / `OR` / parentheses (`IF (A > B) AND (C < D) OR NOT (...)`;

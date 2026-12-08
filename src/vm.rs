@@ -634,6 +634,7 @@ impl<'a> VM<'a> {
                 }
                 Ins::CloseFile { fidx } => { self.files.remove(&fidx); }
                 Ins::Halt => return Ok(()),
+                Ins::Raise(i) => return Err(self.comp.strs[i].clone()),
             }
         }
     }

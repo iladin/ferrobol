@@ -37,6 +37,8 @@ pub enum Ins {
     DisplayNum(i64),
     Newline,
     Halt,
+    /// Print the strs message and exit(1) — runtime error
+    Raise(usize),
     Cond88(usize),    // index into Compiled::cond88; pushes Num(1)/Num(0)
     StrCat { parts: Vec<StrPartDesc>, dst: usize },
     StrSplit {
@@ -121,7 +123,7 @@ enum Target { Label(usize), Para(String) }
 struct CG {
     pub strs: Vec<String>,
     var_index: HashMap<String, usize>,
-    groups: HashMap<String, (usize, usize, usize)>, // OCCURS name -> (base var id, count)
+    groups: HashMap<String, (usize, usize, usize, Vec<usize>)>, // OCCURS name -> (base var id, total count, dep var, dims)
     cond_index: HashMap<String, usize>,
     cond88_defs: Vec<Cond88Def>,
     var_decls: Vec<VarDecl>,
@@ -163,6 +165,78 @@ impl CG {
         self.fixups.push((idx, t));
     }
 
+    /// Emit code that pushes the flat 1-based index for a subscripted
+    /// access. Single-dimension tables take the direct path; nested
+    /// (multi-dimensional) tables get per-dimension bounds checks and a
+    /// composite index `1 + sum_j (idx_j - 1) * stride_j`, all in the
+    /// scaled x100 arithmetic the runtime uses. Returns the
+    /// (base var id, total count, dep var) for the subscripted opcode.
+    fn gen_subscript(
+        &mut self,
+        name: &str,
+        indexes: &[Expr],
+    ) -> Result<(usize, usize, usize), String> {
+        let (base, count, dep, dims) = self
+            .groups
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("'{}' is not an OCCURS table", name))?;
+        if indexes.len() == 1 {
+            self.gen_expr(&indexes[0])?;
+            return Ok((base, count, dep));
+        }
+        if dims.len() != indexes.len() {
+            return Err(format!(
+                "'{}' has {} OCCURS dimension(s) but {} subscript(s) given",
+                name,
+                dims.len(),
+                indexes.len()
+            ));
+        }
+        // per-dimension bounds checks: each subscript must be 1..=dim
+        let mut patch: Vec<usize> = Vec::new();
+        for j in 0..indexes.len() {
+            self.gen_expr(&indexes[j])?;
+            self.emit(Ins::PushNum(100));
+            self.emit(Ins::Sub); // idx - 1
+            self.emit(Ins::PushNum(0));
+            self.emit(Ins::Cmp(CmpOp::Lt));
+            self.emit(Ins::JmpT(0));
+            patch.push(self.here() - 1);
+            self.gen_expr(&indexes[j])?;
+            self.emit(Ins::PushNum(dims[j] as i64 * 100));
+            self.emit(Ins::Cmp(CmpOp::Gt));
+            self.emit(Ins::JmpT(0));
+            patch.push(self.here() - 1);
+        }
+        // composite flat index (scaled arithmetic)
+        for j in 0..indexes.len() {
+            let stride: i64 = dims[j + 1..].iter().map(|d| *d as i64).product();
+            self.gen_expr(&indexes[j])?;
+            self.emit(Ins::PushNum(100));
+            self.emit(Ins::Sub);
+            if stride != 1 {
+                self.emit(Ins::PushNum(stride * 100));
+                self.emit(Ins::Mul);
+            }
+            if j > 0 {
+                self.emit(Ins::Add);
+            }
+        }
+        self.emit(Ins::PushNum(100));
+        self.emit(Ins::Add);
+        let jmp = self.here();
+        self.emit(Ins::Jmp(0));
+        let err_label = self.new_label(); // records the Raise position
+        self.emit(Ins::Raise(0)); // strs[0] = "subscript out of range"
+        let cont_label = self.new_label(); // records the position after Raise
+        self.fixups.push((jmp, Target::Label(cont_label)));
+        for p in patch {
+            self.fixups.push((p, Target::Label(err_label)));
+        }
+        Ok((base, count, dep))
+    }
+
     fn var_id(&self, name: &str) -> Result<usize, String> {
         self.var_index
             .get(name)
@@ -196,12 +270,8 @@ impl CG {
                 let id = self.var_id(v)?;
                 self.emit(Ins::LoadVar(id));
             }
-            Item::Sub(name, index) => {
-                let (base, count, dep) = *self
-                    .groups
-                    .get(name.as_str())
-                    .ok_or_else(|| format!("'{}' is not an OCCURS table", name))?;
-                self.gen_expr(index)?;
+            Item::Sub(name, indexes) => {
+                let (base, count, dep) = self.gen_subscript(name, indexes)?;
                 self.emit(Ins::LoadVarS(base, count, dep));
             }
         }
@@ -214,12 +284,8 @@ impl CG {
             Expr::Num(n) => {
                 self.emit(Ins::PushNum(*n));
             }
-            Expr::Subscript { name, index } => {
-                let (base, count, dep) = *self
-                    .groups
-                    .get(name.as_str())
-                    .ok_or_else(|| format!("'{}' is not an OCCURS table", name))?;
-                self.gen_expr(index)?;
+            Expr::Subscript { name, indexes } => {
+                let (base, count, dep) = self.gen_subscript(name, indexes)?;
                 self.emit(Ins::LoadVarS(base, count, dep));
             }
             Expr::Var(v) => {
@@ -413,12 +479,8 @@ impl CG {
                             let id = self.var_id(v)?;
                             self.emit(Ins::DisplayVar(id));
                         }
-                        Item::Sub(name, index) => {
-                            let (base, count, dep) = *self
-                                .groups
-                                .get(name.as_str())
-                                .ok_or_else(|| format!("'{}' is not an OCCURS table", name))?;
-                            self.gen_expr(index)?;
+                        Item::Sub(name, indexes) => {
+                            let (base, count, dep) = self.gen_subscript(name, indexes)?;
                             self.emit(Ins::DisplayVarS(base, count, dep));
                         }
                     }
@@ -429,12 +491,8 @@ impl CG {
             Stmt::Move { src, sub, dst } => {
                 self.push_item(src)?;
                 match sub {
-                    Some(idx) => {
-                        let (base, count, dep) = *self
-                            .groups
-                            .get(dst.as_str())
-                            .ok_or_else(|| format!("'{}' is not an OCCURS table", dst))?;
-                        self.gen_expr(idx)?;
+                    Some(idxs) => {
+                        let (base, count, dep) = self.gen_subscript(dst, &idxs)?;
                         self.emit(Ins::StoreVarS(base, count, dep));
                     }
                     None => {
@@ -467,12 +525,8 @@ impl CG {
             Stmt::Compute { var, sub, expr } => {
                 self.gen_expr(expr)?;
                 match sub {
-                    Some(idx) => {
-                        let (base, count, dep) = *self
-                            .groups
-                            .get(var.as_str())
-                            .ok_or_else(|| format!("'{}' is not an OCCURS table", var))?;
-                        self.gen_expr(idx)?;
+                    Some(idxs) => {
+                        let (base, count, dep) = self.gen_subscript(var, &idxs)?;
                         self.emit(Ins::StoreVarS(base, count, dep));
                     }
                     None => {
@@ -873,7 +927,7 @@ fn fold_constants(ins: &mut Vec<Ins>) {
 pub fn compile(prog: &Program) -> Result<Compiled, String> {
     let mut var_decls: Vec<VarDecl> = Vec::new();
     let mut var_index: HashMap<String, usize> = HashMap::new();
-    let mut groups: HashMap<String, (usize, usize, usize)> = HashMap::new();
+    let mut groups: HashMap<String, (usize, usize, usize, Vec<usize>)> = HashMap::new();
     for d in &prog.data {
         if d.cond88.is_some() {
             continue; // 88-level condition names are not variables
@@ -884,9 +938,10 @@ pub fn compile(prog: &Program) -> Result<Compiled, String> {
                 .ok_or_else(|| format!("DEPENDING ON '{}' is not a defined variable", n))?,
             None => usize::MAX,
         };
-        let n = if d.occurs > 1 { d.occurs as usize } else { 1 };
+        let dims: Vec<usize> = d.occurs.iter().map(|n| *n as usize).collect();
+        let n: usize = if dims.is_empty() { 1 } else { dims.iter().product() };
         if n > 1 {
-            groups.insert(d.name.clone(), (var_decls.len(), n, dep));
+            groups.insert(d.name.clone(), (var_decls.len(), n, dep, dims));
         }
         for k in 0..n {
             if k == 0 {
@@ -1037,7 +1092,7 @@ fn dce(ins: &mut Vec<Ins>) {
             Ins::Jmp(t) => vec![*t],
             Ins::JmpT(t) | Ins::JmpF(t) => vec![pc + 1, *t],
             Ins::Call(t) => vec![pc + 1, *t],
-            Ins::Halt => vec![],
+            Ins::Halt | Ins::Raise(_) => vec![],
             _ => vec![pc + 1],
         };
         for s in succs {
@@ -1073,8 +1128,8 @@ pub fn disasm(comp: &Compiled) {
             Ins::PushNum(n) => println!("PUSH {}", n),
             Ins::PushStr(i) => println!("PUSHSTR {:?}", comp.strs[*i]),
             Ins::LoadVar(i) => println!("LOAD {}", comp.vars[*i].name),
-            Ins::LoadVarS(b, c, dep) => println!("LOADS {}[1..{}]", comp.vars[*b].name, c),
-            Ins::StoreVarS(b, c, dep) => println!("STORS {}[1..{}]", comp.vars[*b].name, c),
+            Ins::LoadVarS(b, c, _dep) => println!("LOADS {}[1..{}]", comp.vars[*b].name, c),
+            Ins::StoreVarS(b, c, _dep) => println!("STORS {}[1..{}]", comp.vars[*b].name, c),
             Ins::StoreVar(i) => println!("STORE {}", comp.vars[*i].name),
             Ins::Add => println!("ADD"),
             Ins::Sub => println!("SUB"),
@@ -1094,11 +1149,12 @@ pub fn disasm(comp: &Compiled) {
             Ins::Call(t) => println!("CALL {}", t),
             Ins::Ret => println!("RET"),
             Ins::DisplayVar(i) => println!("DISPV {}", comp.vars[*i].name),
-            Ins::DisplayVarS(b, c, dep) => println!("DISPVS {}[1..{}]", comp.vars[*b].name, c),
+            Ins::DisplayVarS(b, c, _dep) => println!("DISPVS {}[1..{}]", comp.vars[*b].name, c),
             Ins::DisplayStr(i) => println!("DISPS {:?}", comp.strs[*i]),
             Ins::DisplayNum(n) => println!("DISPN {}", n),
             Ins::Newline => println!("NL"),
             Ins::Halt => println!("HALT"),
+            Ins::Raise(i) => println!("RAISE {:?}", comp.strs[*i]),
             Ins::Cond88(i) => println!("COND88 #{} (parent {})", i, comp.cond88[*i].parent),
             Ins::OpenFile { name, fidx, mode, st } => println!(
                 "OPENF {:?} slot={} mode={}{}",

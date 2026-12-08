@@ -1,7 +1,7 @@
 # cobolc — status & next ideas
 
 ## Status (green)
-- 30-program suite passes on both backends (stack VM + Cranelift native .exe), output identical.
+- 32-program suite passes on both backends (stack VM + Cranelift native .exe), output identical; negative tests live in neg/ (must exit 1).
 - Dual backends: `cobolc prog.cbl` (VM), `cobolc prog.cbl --native` (standalone exe via rust-lld).
 - Constant folding with jump/call target remapping (bytecode.rs: fold_constants).
 - Intrinsics: LENGTH, INTEGER, MAX, MIN, SUM, MEAN, NUMVAL (numeric results scaled ×100).
@@ -13,12 +13,14 @@
 
 ## Done since last check
 - Dead-code elimination: unreachable code removed (BFS reachability from pc 0 + jump/call targets), branch targets remapped; test dead.cbl
+- Nested (multi-dimensional) OCCURS tables: `GRID OCCURS 3 TIMES OCCURS 4 TIMES`, accessed `GRID(I,J)` or `GRID(I)(J)`; per-dimension bounds checks via the new Ins::Raise opcode; flat index `1 + sum (idx_j-1)*stride_j` composed in codegen (VM/native subscript opcodes unchanged); tests nested.cbl, chained.cbl, neg/oob.cbl
 
 ## Next ideas (pick one)
 - REDEFINES clauses (shared-storage overlay).
 - Native basic-block merging for speed.
 
 ## Gotchas learned
+- Paragraph code is emitted per-chunk and concatenated; branch targets patched directly with paragraph-local positions are WRONG — always register fixups (Target::Label + new_label) so the layout bases get added.
 - native.rs Ins arms run in () context — emit rt_err+retn(cx.c(1)), never Rust `return Err`.
 - cranelift IntCC: SignedGreaterThan/SignedLessThan (no GreaterThan).
 - All numerics scaled ×100 — LENGTH-style results need ×100.

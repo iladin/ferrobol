@@ -180,7 +180,7 @@ impl Parser {
             }
             let (rec_name, rec_len) = self.parse_record_block()?;
             data.push(DataItem {
-                    occurs: 1,
+                    occurs: Vec::new(),
                     odo: None,
                 name: rec_name.clone(),
                 level: 1,
@@ -466,7 +466,7 @@ impl Parser {
                     len: 0,
                     value: None,
                     cond88: Some(spec),
-                    occurs: 1,
+                    occurs: Vec::new(),
                     odo: None,
                 });
                 continue;
@@ -476,7 +476,7 @@ impl Parser {
             let mut int_digits = 0;
             let mut dec_digits = 0;
             let mut have_pic = false;
-            let mut occurs = 1;
+            let mut occurs: Vec<i32> = Vec::new();
             let mut odo: Option<String> = None;
 
             if self.at_word("PIC") || self.at_word("PICTURE") {
@@ -594,16 +594,16 @@ impl Parser {
                 }
             }
 
-            // OCCURS n TIMES clause
-            if self.at_word("OCCURS") {
+            // OCCURS n TIMES clause (chains for nested / multi-dimensional tables)
+            while self.at_word("OCCURS") {
                 self.eat();
-                occurs = match self.eat() {
+                let mut dim = match self.eat() {
                     Tok::Num(n) if n >= 1 => n as i32,
                     t => return Err(self.perr(format!("bad OCCURS count, found {:?}", t))),
                 };
                 if self.at_word("TO") {
                     self.eat();
-                    occurs = match self.eat() {
+                    dim = match self.eat() {
                         Tok::Num(n) if n >= 1 => n as i32,
                         t => return Err(self.perr(format!("bad OCCURS max, found {:?}", t))),
                     };
@@ -617,6 +617,12 @@ impl Parser {
                         t => return Err(self.perr(format!("bad DEPENDING ON name, found {:?}", t))),
                     };
                 }
+                occurs.push(dim);
+            }
+            if odo.is_some() && occurs.len() > 1 {
+                return Err(self.perr(
+                    "DEPENDING ON is not supported on nested (multi-dimensional) tables yet".into(),
+                ));
             }
 
             // defaults when PIC omitted
@@ -732,17 +738,28 @@ impl Parser {
             Tok::Word(w) => {
                 if matches!(self.peek(), Tok::LParen) {
                     // subscripted item: NAME(expr)
-                    self.eat(); // (
-                    let e = self.expr()?;
-                    match self.eat() {
-                        Tok::RParen => {}
-                        t => {
-                            return Err(self.perr(format!(
-                                "expected ')' after subscript, found {:?}", t
-                            )))
+                    let mut idxs = Vec::new();
+                    while matches!(self.peek(), Tok::LParen) {
+                        self.eat(); // (
+                        loop {
+                            let e = self.expr()?;
+                            idxs.push(e);
+                            if matches!(self.peek(), Tok::Comma) {
+                                self.eat();
+                                continue;
+                            }
+                            break;
+                        }
+                        match self.eat() {
+                            Tok::RParen => {}
+                            t => {
+                                return Err(self.perr(format!(
+                                    "expected ')' after subscript, found {:?}", t
+                                )))
+                            }
                         }
                     }
-                    return Ok(Item::Sub(w, Box::new(e)));
+                    return Ok(Item::Sub(w, idxs));
                 }
                 Ok(match w.as_str() {
                     // COBOL special registers / literals
@@ -933,13 +950,24 @@ impl Parser {
             t => return Err(self.perr(format!("expected destination name, found {:?}", t))),
         };
         let sub = if matches!(self.peek(), Tok::LParen) {
-            self.eat();
-            let e = self.expr()?;
-            match self.eat() {
-                Tok::RParen => {}
-                t => return Err(self.perr(format!("expected ')' after subscript, found {:?}", t))),
+            let mut idxs = Vec::new();
+            while matches!(self.peek(), Tok::LParen) {
+                self.eat();
+                loop {
+                    let e = self.expr()?;
+                    idxs.push(e);
+                    if matches!(self.peek(), Tok::Comma) {
+                        self.eat();
+                        continue;
+                    }
+                    break;
+                }
+                match self.eat() {
+                    Tok::RParen => {}
+                    t => return Err(self.perr(format!("expected ')' after subscript, found {:?}", t))),
+                }
             }
-            Some(e)
+            Some(idxs)
         } else {
             None
         };
@@ -1029,13 +1057,24 @@ impl Parser {
             t => return Err(self.perr(format!("expected target name, found {:?}", t))),
         };
         let sub = if matches!(self.peek(), Tok::LParen) {
-            self.eat();
-            let e = self.expr()?;
-            match self.eat() {
-                Tok::RParen => {}
-                t => return Err(self.perr(format!("expected ')' after subscript, found {:?}", t))),
+            let mut idxs = Vec::new();
+            while matches!(self.peek(), Tok::LParen) {
+                self.eat();
+                loop {
+                    let e = self.expr()?;
+                    idxs.push(e);
+                    if matches!(self.peek(), Tok::Comma) {
+                        self.eat();
+                        continue;
+                    }
+                    break;
+                }
+                match self.eat() {
+                    Tok::RParen => {}
+                    t => return Err(self.perr(format!("expected ')' after subscript, found {:?}", t))),
+                }
             }
-            Some(e)
+            Some(idxs)
         } else {
             None
         };
@@ -1119,17 +1158,28 @@ impl Parser {
                 if matches!(self.peek_at(1), Tok::LParen) {
                     // subscripted reference: NAME(expr)
                     self.eat(); // name
-                    self.eat(); // (
-                    let idx = self.expr()?;
-                    match self.eat() {
-                        Tok::RParen => {}
-                        t => {
-                            return Err(self.perr(format!(
-                                "expected ')' after subscript, found {:?}", t
-                            )))
+                    let mut idxs = Vec::new();
+                    while matches!(self.peek(), Tok::LParen) {
+                        self.eat(); // (
+                        loop {
+                            let idx = self.expr()?;
+                            idxs.push(idx);
+                            if matches!(self.peek(), Tok::Comma) {
+                                self.eat();
+                                continue;
+                            }
+                            break;
+                        }
+                        match self.eat() {
+                            Tok::RParen => {}
+                            t => {
+                                return Err(self.perr(format!(
+                                    "expected ')' after subscript, found {:?}", t
+                                )))
+                            }
                         }
                     }
-                    return Ok(Expr::Subscript { name: w, index: Box::new(idx) });
+                    return Ok(Expr::Subscript { name: w, indexes: idxs });
                 }
                 self.eat();
                 Ok(Expr::Var(w))
