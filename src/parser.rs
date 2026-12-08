@@ -694,14 +694,30 @@ impl Parser {
             Tok::Num(n) => Ok(Item::Num(n * 100)),
             Tok::Dec(v) => Ok(Item::Num(v)),
             Tok::StrLit(s) => Ok(Item::Str(s)),
-            Tok::Word(w) => Ok(match w.as_str() {
-                // COBOL special registers / literals
-                "ZERO" | "ZEROS" | "ZEROES" => Item::Num(0),
-                "SPACES" | "SPACE" => Item::Str(" ".repeat(10)),
-                "HIGH-VALUES" => Item::Str("\u{FF}".repeat(10)),
-                "LOW-VALUES" => Item::Str("\u{0}".repeat(10)),
-                _ => Item::Var(w),
-            }),
+            Tok::Word(w) => {
+                if matches!(self.peek(), Tok::LParen) {
+                    // subscripted item: NAME(expr)
+                    self.eat(); // (
+                    let e = self.expr()?;
+                    match self.eat() {
+                        Tok::RParen => {}
+                        t => {
+                            return Err(self.perr(format!(
+                                "expected ')' after subscript, found {:?}", t
+                            )))
+                        }
+                    }
+                    return Ok(Item::Sub(w, Box::new(e)));
+                }
+                Ok(match w.as_str() {
+                    // COBOL special registers / literals
+                    "ZERO" | "ZEROS" | "ZEROES" => Item::Num(0),
+                    "SPACES" | "SPACE" => Item::Str(" ".repeat(10)),
+                    "HIGH-VALUES" => Item::Str("\u{FF}".repeat(10)),
+                    "LOW-VALUES" => Item::Str("\u{0}".repeat(10)),
+                    _ => Item::Var(w),
+                })
+            }
             t => Err(self.perr(format!("expected literal or name, found {:?}", t))),
         }
     }

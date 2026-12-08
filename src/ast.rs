@@ -8,6 +8,8 @@ pub enum Item {
     Num(i64),
     Str(String),
     Var(String),
+    /// `NAME(index)` — subscripted reference into an OCCURS table
+    Sub(String, Box<Expr>),
 }
 
 #[derive(Debug, Clone)]

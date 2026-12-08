@@ -91,6 +91,7 @@ impl<'a> VM<'a> {
                     // Item::Num is already scaled by 100
                     Item::Num(n) => Value::Num(*n),
                     Item::Str(s) => Value::Str(s.clone()),
+                    Item::Sub(..) => unreachable!("subscript not valid in VALUE clause"),
                     Item::Var(src) => {
                         match comp.vars.iter().position(|x| x.name == *src) {
                             Some(j) => vars[j].clone(),

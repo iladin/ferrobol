@@ -195,6 +195,14 @@ impl CG {
                 let id = self.var_id(v)?;
                 self.emit(Ins::LoadVar(id));
             }
+            Item::Sub(name, index) => {
+                let (base, count) = *self
+                    .groups
+                    .get(name.as_str())
+                    .ok_or_else(|| format!("'{}' is not an OCCURS table", name))?;
+                self.gen_expr(index)?;
+                self.emit(Ins::LoadVarS(base, count));
+            }
         }
         Ok(())
     }
@@ -318,6 +326,9 @@ impl CG {
             Item::Str(s) => {
                 self.emit(Ins::PushNum(if !s.trim_end().is_empty() { 1 } else { 0 }))
             }
+            Item::Sub(..) => {
+                return Err("subscripted item is not valid in a condition".into())
+            }
         }
         if not {
             self.invert()?;
@@ -352,7 +363,9 @@ impl CG {
                 self.strs.push(s.clone());
                 Ok(StrSrc::Lit(idx))
             }
-            Item::Num(_) => Err("STRING/UNSTRING source must be alphanumeric".into()),
+            Item::Num(_) | Item::Sub(..) => {
+                Err("STRING/UNSTRING source must be alphanumeric".into())
+            }
         }
     }
 
@@ -398,6 +411,11 @@ impl CG {
                         Item::Var(v) => {
                             let id = self.var_id(v)?;
                             self.emit(Ins::DisplayVar(id));
+                        }
+                        Item::Sub(..) => {
+                            return Err(
+                                "DISPLAY of subscripted item is not supported yet".into()
+                            )
                         }
                     }
                 }
