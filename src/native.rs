@@ -1928,6 +1928,38 @@ impl Nat {
                             }
                             cx.br(next);
                         }
+                        Ins::DisplayVarS(base, count) => {
+                            let (sv, _) = cx.pop();
+                            let sub = cx.sdiv(sv, cx.c(100));
+                            let lo = cx.icmp(IntCC::SignedLessThan, sub, cx.c(1));
+                            let hi = cx.icmp(IntCC::SignedGreaterThan, sub, cx.c(*count as i64));
+                            let bad = cx.bor(lo, hi);
+                            let okb = cx.blk();
+                            let errb = cx.blk();
+                            cx.brif(bad, errb, okb);
+                            cx.at(errb);
+                            cx.call("rt_err",
+                                &[cx.iadd(cx.sym("errmsg"), cx.c(0)),
+                                  cx.c(21)]);
+                            cx.retn(cx.c(1));
+                            cx.at(okb);
+                            let sl = &vars[*base];
+                            let stride = (vars[*base + 1].off - sl.off) as i64;
+                            let a = cx.iadd(cx.iadd(cx.sym("vars"), cx.c(sl.off as i64)),
+                                            cx.imul(cx.isub(sub, cx.c(1)), cx.c(stride)));
+                            if sl.alnum {
+                                cx.call("rt_print_trim",
+                                        &[a, cx.c(sl.len as i64)]);
+                            } else {
+                                let x = cx.ld(a, 0);
+                                let sc = cx.sym("scratch");
+                                let len = cx.call("rt_format_num",
+                                        &[sc, x, cx.c(sl.dec as i64),
+                                         cx.c(sl.int as i64), cx.c(65536)]).unwrap();
+                                cx.call("rt_print_bytes", &[sc, len]);
+                            }
+                            cx.br(next);
+                        }
                         Ins::DisplayStr(k) => {
                             let (off, len) = strs[*k];
                             let a = cx.iadd(cx.sym("strs"), cx.c(off as i64));

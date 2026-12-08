@@ -500,6 +500,22 @@ impl<'a> VM<'a> {
                         Value::Num(n) => print!("{}", format_num(*n, d.dec_digits, d.int_digits)),
                     }
                 }
+                Ins::DisplayVarS(base, count) => {
+                    let iv = self.stack.pop().ok_or("stack underflow")?;
+                    let Value::Num(s) = iv else {
+                        return Err("subscript must be numeric".into())
+                    };
+                    let sub = s / 100;
+                    if sub < 1 || sub > count as i64 {
+                        return Err(format!("subscript {} out of range 1..{}", sub, count));
+                    }
+                    let idx = base + (sub - 1) as usize;
+                    let d = &self.comp.vars[idx];
+                    match &self.vars[idx] {
+                        Value::Str(st) => print!("{}", trim_end(st)),
+                        Value::Num(n) => print!("{}", format_num(*n, d.dec_digits, d.int_digits)),
+                    }
+                }
                 Ins::DisplayStr(i) => print!("{}", self.comp.strs[i]),
                 Ins::DisplayNum(n) => {
                     // n is scaled by 100; print cleanly

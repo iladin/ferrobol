@@ -32,6 +32,7 @@ pub enum Ins {
     Call(usize),       // paragraph call
     Ret,               // return if called, else fall through
     DisplayVar(usize),
+    DisplayVarS(usize, usize), // (base var id, count): subscripted display; index on stack
     DisplayStr(usize),
     DisplayNum(i64),
     Newline,
@@ -412,10 +413,13 @@ impl CG {
                             let id = self.var_id(v)?;
                             self.emit(Ins::DisplayVar(id));
                         }
-                        Item::Sub(..) => {
-                            return Err(
-                                "DISPLAY of subscripted item is not supported yet".into()
-                            )
+                        Item::Sub(name, index) => {
+                            let (base, count) = *self
+                                .groups
+                                .get(name.as_str())
+                                .ok_or_else(|| format!("'{}' is not an OCCURS table", name))?;
+                            self.gen_expr(index)?;
+                            self.emit(Ins::DisplayVarS(base, count));
                         }
                     }
                 }
@@ -1035,6 +1039,7 @@ pub fn disasm(comp: &Compiled) {
             Ins::Call(t) => println!("CALL {}", t),
             Ins::Ret => println!("RET"),
             Ins::DisplayVar(i) => println!("DISPV {}", comp.vars[*i].name),
+            Ins::DisplayVarS(b, c) => println!("DISPVS {}[1..{}]", comp.vars[*b].name, c),
             Ins::DisplayStr(i) => println!("DISPS {:?}", comp.strs[*i]),
             Ins::DisplayNum(n) => println!("DISPN {}", n),
             Ins::Newline => println!("NL"),
