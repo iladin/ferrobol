@@ -7,10 +7,10 @@
 - Intrinsics: LENGTH, INTEGER, MAX, MIN, SUM, MEAN, NUMVAL (numeric results scaled ×100).
 - Subscripted MOVE targets and sources (T(I) on both sides).
 - Subscripted DISPLAY items (DISPLAY T(I)).
+- PIC adjacent-character repetition (`PIC XX`, `PIC XXX`) in both WORKING-STORAGE and record PIC clauses.
 - OCCURS tables with runtime subscripts (LoadVarS/StoreVarS, bounds-checked on both backends).
 
 ## Next ideas (pick one)
-- PIC adjacent-character repetition (`PIC XX`) — parser currently only accepts `X(n)`.
 - REDEFINES clauses (shared-storage overlay).
 - OCCURS DEPENDING ON (variable-length tables).
 - Dead-code elimination pass; native basic-block merging for speed.

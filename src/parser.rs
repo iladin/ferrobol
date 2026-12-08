@@ -294,6 +294,14 @@ impl Parser {
                 Tok::Word(w) if w == "X" => {
                     total += repeat(self).unwrap_or(1);
                 }
+                Tok::Word(w) if !w.is_empty() && w.chars().all(|c| c == 'X') => {
+                    // adjacent X repetition: "XX" = two alphanumeric chars
+                    let c = w.len() as i32;
+                    match repeat(self) {
+                        Some(r) => total += c * r,
+                        None => total += c,
+                    }
+                }
                 Tok::Word(w) if w.len() > 1 && w.starts_with('S')
                         && w[1..].chars().all(|c| c.is_ascii_digit()) => {
                     let mut d = (w.len() - 1) as i32;
@@ -505,6 +513,15 @@ impl Parser {
                         Tok::Word(w) if w == "X" => {
                             alnum = true;
                             int_digits = repeat(self).unwrap_or(1);
+                        }
+                        Tok::Word(w) if !w.is_empty() && w.chars().all(|c| c == 'X') => {
+                            // adjacent X repetition: "XX" = two alphanumeric chars
+                            alnum = true;
+                            let c = w.len() as i32;
+                            match repeat(self) {
+                                Some(r) => int_digits += c * r,
+                                None => int_digits += c,
+                            }
                         }
                         // Signed numeric PIC: "S9", "S9(3)", "S99" — the S
                         // is documentation only (storage is i64 either way).
