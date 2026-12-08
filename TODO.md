@@ -1,7 +1,7 @@
 # cobolc — status & next ideas
 
 ## Status (green)
-- 29-program suite passes on both backends (stack VM + Cranelift native .exe), output identical.
+- 30-program suite passes on both backends (stack VM + Cranelift native .exe), output identical.
 - Dual backends: `cobolc prog.cbl` (VM), `cobolc prog.cbl --native` (standalone exe via rust-lld).
 - Constant folding with jump/call target remapping (bytecode.rs: fold_constants).
 - Intrinsics: LENGTH, INTEGER, MAX, MIN, SUM, MEAN, NUMVAL (numeric results scaled ×100).
@@ -11,9 +11,12 @@
 - PIC adjacent-character repetition (`PIC XX`, `PIC XXX`) in both WORKING-STORAGE and record PIC clauses.
 - OCCURS tables with runtime subscripts (LoadVarS/StoreVarS, bounds-checked on both backends).
 
+## Done since last check
+- Dead-code elimination: unreachable code removed (BFS reachability from pc 0 + jump/call targets), branch targets remapped; test dead.cbl
+
 ## Next ideas (pick one)
 - REDEFINES clauses (shared-storage overlay).
-- Dead-code elimination pass; native basic-block merging for speed.
+- Native basic-block merging for speed.
 
 ## Gotchas learned
 - native.rs Ins arms run in () context — emit rt_err+retn(cx.c(1)), never Rust `return Err`.

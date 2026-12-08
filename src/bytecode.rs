@@ -1017,7 +1017,51 @@ pub fn compile(prog: &Program) -> Result<Compiled, String> {
     // optimization: constant folding (semantics-preserving)
     fold_constants(&mut ins);
 
+    // optimization: dead code elimination (unreachable after Jmp/Halt)
+    dce(&mut ins);
+
     Ok(Compiled { ins, strs: cg.strs, vars: cg.var_decls, cond88: cg.cond88_defs })
+}
+
+// Dead-code elimination: keep instructions reachable from pc 0 or any
+// Jmp/JmpT/JmpF/Call target, then remap branch immediates. Ret is
+// treated as fall-through (conservative); Halt terminates.
+fn dce(ins: &mut Vec<Ins>) {
+    let old = std::mem::take(ins);
+    let n = old.len();
+    let mut reach = vec![false; n];
+    let mut stack = vec![0usize];
+    reach[0] = true;
+    while let Some(pc) = stack.pop() {
+        let succs: Vec<usize> = match &old[pc] {
+            Ins::Jmp(t) => vec![*t],
+            Ins::JmpT(t) | Ins::JmpF(t) => vec![pc + 1, *t],
+            Ins::Call(t) => vec![pc + 1, *t],
+            Ins::Halt => vec![],
+            _ => vec![pc + 1],
+        };
+        for s in succs {
+            if s < n && !reach[s] {
+                reach[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    let mut map = vec![0usize; n];
+    let mut out: Vec<Ins> = Vec::with_capacity(n);
+    for (i, it) in old.into_iter().enumerate() {
+        if reach[i] {
+            map[i] = out.len();
+            out.push(it);
+        }
+    }
+    for it in out.iter_mut() {
+        match it {
+            Ins::Jmp(t) | Ins::JmpT(t) | Ins::JmpF(t) | Ins::Call(t) => *t = map[*t],
+            _ => {}
+        }
+    }
+    *ins = out;
 }
 
 // ============================== Disassembler ==============================
