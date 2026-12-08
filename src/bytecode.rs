@@ -396,10 +396,22 @@ impl CG {
                 self.emit(Ins::Newline);
             }
 
-            Stmt::Move { src, dst } => {
+            Stmt::Move { src, sub, dst } => {
                 self.push_item(src)?;
-                let d = self.var_id(dst)?;
-                self.emit(Ins::StoreVar(d));
+                match sub {
+                    Some(idx) => {
+                        let (base, count) = *self
+                            .groups
+                            .get(dst.as_str())
+                            .ok_or_else(|| format!("'{}' is not an OCCURS table", dst))?;
+                        self.gen_expr(idx)?;
+                        self.emit(Ins::StoreVarS(base, count));
+                    }
+                    None => {
+                        let d = self.var_id(dst)?;
+                        self.emit(Ins::StoreVar(d));
+                    }
+                }
             }
 
             Stmt::Add { operands, base, into } => {

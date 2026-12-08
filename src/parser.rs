@@ -881,7 +881,18 @@ impl Parser {
             Tok::Word(w) => w,
             t => return Err(self.perr(format!("expected destination name, found {:?}", t))),
         };
-        Ok(Stmt::Move { src, dst })
+        let sub = if matches!(self.peek(), Tok::LParen) {
+            self.eat();
+            let e = self.expr()?;
+            match self.eat() {
+                Tok::RParen => {}
+                t => return Err(self.perr(format!("expected ')' after subscript, found {:?}", t))),
+            }
+            Some(e)
+        } else {
+            None
+        };
+        Ok(Stmt::Move { src, dst, sub })
     }
 
     fn arithmetic_operands(&mut self, end_word: &str) -> Result<(Vec<Operand>, String), String> {

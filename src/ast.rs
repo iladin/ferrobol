@@ -29,7 +29,7 @@ pub enum Operand { Num(i64), Var(String) }
                     // parsed for completeness but not yet consumed
 pub enum Stmt {
     Display(Vec<Item>),
-    Move { src: Item, dst: String },
+    Move { src: Item, dst: String, sub: Option<Expr> },
     /// `base` is the TO/FROM operand (None for a bare GIVING form, which
     /// seeds from zero); `into` is the destination (the GIVING target when
     /// present, else `base`).

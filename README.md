@@ -53,7 +53,8 @@ stored as exact i64 fixed-point scaled by 100.
 - `COMPUTE x = a + b * (c - d) / e` (parens, unary minus, exact decimals)
 - Intrinsic functions in COMPUTE expressions: `LENGTH(x)`, `INTEGER(x)`, `MAX(a,b,...)`, `MIN(a,b,...)`, `SUM(a,b,...)`, `MEAN(a,b,...)` (results truncated, consistent with `/`)
 - `OCCURS n TIMES` tables with runtime subscripts: `ELEM(I)` reads and
-  `COMPUTE ELEM(I) = ...` writes, bounds-checked (1..=n) on both backends
+  `COMPUTE ELEM(I) = ...` and `MOVE ... TO ELEM(I)`
+  writes, bounds-checked (1..=n) on both backends
 - `IF / ELSE / END-IF`, including `IS EQUAL TO`, `IS GREATER THAN`,
   `NOT`, 88-level condition names, and compound conditions with
   `AND` / `OR` / parentheses (`IF (A > B) AND (C < D) OR NOT (...)`;
