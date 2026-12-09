@@ -96,7 +96,6 @@ struct Cx<'a> {
     // value stack (variable slots reused across expressions)
     vars: Vec<Variable>,
     stack: Vec<(Variable, StTy)>,
-    blocks: Vec<ir::Block>,
 }
 
 impl<'a> Cx<'a> {
@@ -104,7 +103,7 @@ impl<'a> Cx<'a> {
            syms: HashMap<&'static str, ir::Value>,
            f: HashMap<String, ir::FuncRef>,
            params: Vec<ir::Value>) -> Self {
-        Cx { fb, syms, f, params, vars: Vec::new(), stack: Vec::new(), blocks: Vec::new() }
+        Cx { fb, syms, f, params, vars: Vec::new(), stack: Vec::new() }
     }
     fn c(&self, n: i64) -> ir::Value { self.fb.borrow_mut().ins().iconst(I64, n) }
     fn c32(&self, n: i32) -> ir::Value { self.fb.borrow_mut().ins().iconst(I32, n as i64) }
@@ -131,7 +130,13 @@ impl<'a> Cx<'a> {
     fn sym(&self, name: &str) -> ir::Value { *self.syms.get(name).expect("global") }
     fn blk(&self) -> ir::Block { self.fb.borrow_mut().create_block() }
     fn at(&self, b: ir::Block) { self.fb.borrow_mut().switch_to_block(b); }
-    fn br(&self, b: ir::Block) { self.fb.borrow_mut().ins().jump(b, &[]); }
+    fn br(&self, b: ir::Block) {
+        // a jump to the block currently being emitted into is a no-op:
+        // the next instruction simply continues in this block (the
+        // basic-block merge in emit_main relies on this)
+        if self.fb.borrow().current_block() == Some(b) { return; }
+        self.fb.borrow_mut().ins().jump(b, &[]);
+    }
     fn brif(&self, cond: ir::Value, t: ir::Block, f: ir::Block) {
         self.fb.borrow_mut().ins().brif(cond, t, &[], f, &[]);
     }
@@ -187,9 +192,13 @@ impl<'a> Cx<'a> {
     }
     /// Dispatch on a runtime value to one of the pre-created blocks
     /// (jump table; used for the shadow-callstack `Ret`).
-    fn ret_dispatch(&mut self, saved: ir::Value, fallback: ir::Block) {
+    fn ret_dispatch(&mut self, saved: ir::Value, table: &[ir::Block], fallback: ir::Block) {
         let mut sw = Switch::new();
-        for (i, &b) in self.blocks.iter().enumerate() {
+        // entry i = return address i -> its block; addresses that are not
+        // real call-return targets point at `fallback` so the switch adds
+        // no extra edges into ordinary blocks (which would break SSA
+        // dominance for values defined along the fall-through path)
+        for (i, &b) in table.iter().enumerate() {
             sw.set_entry(i as u128, b);
         }
         sw.emit(&mut *self.fb.borrow_mut(), saved, fallback);
@@ -236,6 +245,7 @@ impl Nat {
             f.insert(fname.to_string(), self.module.declare_func_in_func(*fid2, &mut ctx.func));
         }
         let mut fbcx = FunctionBuilderContext::new();
+        let dump = std::env::var("COBOLC_DUMP").is_ok() && name == "cobol_main";
         {
             let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fbcx);
             let entry = fb.create_block();
@@ -254,6 +264,7 @@ impl Nat {
             fb.seal_all_blocks();
             fb.finalize(self.module.target_config());
         }
+        if dump { println!("{}", ctx.func); }
         self.module.define_function(fid, &mut ctx)
             .map_err(|e| format!("{}: {:?}", name, e))?;
         Ok(())
@@ -1574,12 +1585,65 @@ impl Nat {
                 // __outh = GetStdHandle(-11)
                 let h = cx.call("getsh", &[cx.c32(-11)]).unwrap();
                 cx.st(cx.sym("outh"), 0, h);
-                // one block per instruction, plus a final exit block
-                cx.blocks = (0..=n).map(|_| cx.blk()).collect();
-                cx.br(cx.blocks[0]);
+                // ---- basic-block layout ----
+                // Consecutive instructions share one cranelift block; a new
+                // block starts only where control flow can leave (branches,
+                // calls, traps) or where the fall-through edge originates
+                // from a sub-block (bounds-checked subscripts, division by
+                // zero, file I/O with status). This removes most explicit
+                // jumps and, more importantly, the SSA phis the value-stack
+                // variables would otherwise need at every instruction.
+                let is_term = |ins: &Ins| match ins {
+                    Ins::Jmp(_) | Ins::JmpT(_) | Ins::JmpF(_) | Ins::Call(_)
+                    | Ins::Ret | Ins::Halt | Ins::Raise(_) | Ins::Div
+                    | Ins::FnLen | Ins::FnInt | Ins::OpenFile { .. }
+                    | Ins::LoadVarS(..) | Ins::StoreVarS(..)
+                    | Ins::DisplayVarS(..) => true,
+                    Ins::WriteRec { st, .. } | Ins::ReadRec { st, .. } => {
+                        *st != NO_STATUS
+                    }
+                    _ => false,
+                };
+                // jump/call targets must start a block: a backward branch
+                // landing mid-block would re-execute the merged prefix
+                let mut forced = vec![false; n + 1];
+                for ins in &comp.ins {
+                    match ins {
+                        Ins::Jmp(t) | Ins::JmpT(t) | Ins::JmpF(t) | Ins::Call(t) => {
+                            forced[*t] = true;
+                        }
+                        _ => {}
+                    }
+                }
+                let mut assign = vec![0usize; n];
+                let mut nb = 1usize;
+                for i in 1..n {
+                    if is_term(&comp.ins[i - 1]) || forced[i] { nb += 1; }
+                    assign[i] = nb - 1;
+                }
+                let exit = nb;
+                let bh: Vec<ir::Block> = (0..=exit).map(|_| cx.blk()).collect();
+                let tgt: Vec<ir::Block> = (0..n)
+                    .map(|i| bh[assign[i]])
+                    .chain(std::iter::once(bh[exit]))
+                    .collect();
+                // dense Ret jump table: only real call-return addresses
+                // (i+1 for each Call at i) may point at instruction blocks
+                let mut is_ret = vec![false; n + 1];
+                let mut max_ret = 0usize;
                 for (i, ins) in comp.ins.iter().enumerate() {
-                    cx.at(cx.blocks[i]);
-                    let next = cx.blocks[i + 1];
+                    if matches!(ins, Ins::Call(_)) {
+                        is_ret[i + 1] = true;
+                        max_ret = max_ret.max(i + 1);
+                    }
+                }
+                let ret_table: Vec<ir::Block> = (0..=max_ret)
+                    .map(|i| if is_ret[i] { tgt[i] } else { bh[exit] })
+                    .collect();
+                cx.br(tgt[0]);
+                for (i, ins) in comp.ins.iter().enumerate() {
+                    cx.at(tgt[i]);
+                    let next = tgt[i + 1];
                     match ins {
                         Ins::PushNum(v) => {
                             let x = cx.c(*v);
@@ -1657,6 +1721,8 @@ impl Nat {
                                };
                                let hi = cx.icmp(IntCC::SignedGreaterThan, sub, bound);
                             let bad = cx.bor(lo, hi);
+                            // fresh single-predecessor OK block: the popped raw
+                            // operand values must stay dominated
                             let okb = cx.blk();
                             let errb = cx.blk();
                             cx.brif(bad, errb, okb);
@@ -1693,6 +1759,8 @@ impl Nat {
                                };
                                let hi = cx.icmp(IntCC::SignedGreaterThan, sub, bound);
                             let bad = cx.bor(lo, hi);
+                            // fresh single-predecessor OK block: the popped raw
+                            // operand values must stay dominated
                             let okb = cx.blk();
                             let errb = cx.blk();
                             cx.brif(bad, errb, okb);
@@ -1754,7 +1822,10 @@ impl Nat {
                                     cx.push_num(r);
                                 }
                                 _ => {
-                                    // division by zero -> runtime error
+                                    // division by zero -> runtime error. The
+                                    // quotient lives in a fresh single-predecessor
+                                    // block so the popped raw operand values stay
+                                    // dominated even after basic-block merging.
                                     let zb = cx.blk();
                                     let db = cx.blk();
                                     cx.brif(cx.icmp(IntCC::Equal, b, cx.c(0)),
@@ -1802,31 +1873,32 @@ impl Nat {
                                     cx.icmp(cc, r, cx.c(0))
                                 }
                                 _ => {
-                                    let eb = cx.blk();
-                                    cx.br(eb);
-                                    cx.at(eb);
+                                    // mixed numeric/alphanumeric operands:
+                                    // runtime type error. rt_err never
+                                    // returns; the dead 0 flag keeps the
+                                    // value stack consistent so the merged
+                                    // fall-through block still lowers.
                                     cx.call("rt_err",
                                         &[cx.iadd(cx.sym("strs"), cx.c(strs[2].0 as i64)),
                                           cx.c(strs[2].1 as i64)]);
-                                    cx.br(next);
-                                    continue;
+                                    cx.c(0)
                                 }
                             };
                             cx.push_num(cx.sel(flag, cx.c(1), cx.c(0)));
                             cx.br(next);
                         }
                         Ins::Jmp(t) => {
-                            cx.br(cx.blocks[*t]);
+                            cx.br(tgt[*t]);
                         }
                         Ins::JmpT(t) => {
                             let (v, _) = cx.pop();
                             let nz = cx.icmp(IntCC::NotEqual, v, cx.c(0));
-                            cx.brif(nz, cx.blocks[*t], next);
+                            cx.brif(nz, tgt[*t], next);
                         }
                         Ins::JmpF(t) => {
                             let (v, _) = cx.pop();
                             let z = cx.icmp(IntCC::Equal, v, cx.c(0));
-                            cx.brif(z, cx.blocks[*t], next);
+                            cx.brif(z, tgt[*t], next);
                         }
                         Ins::LAnd | Ins::LOr => {
                             let is_and = matches!(comp.ins[i], Ins::LAnd);
@@ -1908,7 +1980,7 @@ impl Nat {
                                                cx.imul(sp, cx.c(8)));
                             cx.st(addr, 0, cx.c((i + 1) as i64));
                             cx.st(cx.sym("sp"), 0, cx.iadd(sp, cx.c(1)));
-                            cx.br(cx.blocks[*t]);
+                            cx.br(tgt[*t]);
                         }
                         Ins::Ret => {
                             let sp = cx.ld(cx.sym("sp"), 0);
@@ -1921,7 +1993,7 @@ impl Nat {
                             let addr = cx.iadd(cx.sym("callstack"),
                                                cx.imul(sp2, cx.c(8)));
                             let saved = cx.ld(addr, 0);
-                            cx.ret_dispatch(saved, cx.blocks[n]);
+                            cx.ret_dispatch(saved, &ret_table, bh[exit]);
                         }
                         Ins::DisplayVar(v) => {
                             let sl = &vars[*v];
@@ -1951,6 +2023,8 @@ impl Nat {
                                };
                                let hi = cx.icmp(IntCC::SignedGreaterThan, sub, bound);
                             let bad = cx.bor(lo, hi);
+                            // fresh single-predecessor OK block: the popped raw
+                            // operand values must stay dominated
                             let okb = cx.blk();
                             let errb = cx.blk();
                             cx.brif(bad, errb, okb);
@@ -1993,7 +2067,7 @@ impl Nat {
                             cx.br(next);
                         }
                         Ins::Halt => {
-                            cx.br(cx.blocks[n]);
+                            cx.br(tgt[n]);
                         }
                         Ins::Raise(i) => {
                             cx.call("rt_err",
@@ -2224,7 +2298,7 @@ impl Nat {
                     }
                 }
                 // final block: flush and return 0
-                cx.at(cx.blocks[n]);
+                cx.at(bh[exit]);
                 cx.call("rt_flush", &[]);
                 cx.retn(cx.c(0));
             })?;
