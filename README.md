@@ -1,5 +1,7 @@
 # Ferrobol — a COBOL compiler in Rust
 
+[![tests](https://github.com/iladin/ferrobol/actions/workflows/test.yml/badge.svg)](https://github.com/iladin/ferrobol/actions/workflows/test.yml)
+
 **🌐 Live site:** [iladin.github.io/ferrobol](https://iladin.github.io/ferrobol/)
 — features, demo output & benchmarks
 

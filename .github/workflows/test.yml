@@ -1,0 +1,22 @@
+name: tests
+
+on: [push, pull_request, workflow_dispatch]
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - name: Build (release)
+        run: cargo build --release
+      - name: Regression suite (VM + native backends, negative tests)
+        shell: bash
+        run: bash scripts/run_tests.sh

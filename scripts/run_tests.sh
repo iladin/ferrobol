@@ -45,6 +45,20 @@ for f in *.cbl; do
     new=$((new+1))
   fi
 done
+
+# ---- negative tests: every neg/*.cbl must exit non-zero on BOTH backends ----
+neg_pass=0; neg_fail=0
+for f in neg/*.cbl; do
+  "./$BIN" "$f" > /dev/null 2>&1; vm_rc=$?
+  "./$BIN" "$f" --native > /dev/null 2>&1; nat_rc=$?
+  if [ "$vm_rc" -ne 0 ] && [ "$nat_rc" -ne 0 ]; then
+    neg_pass=$((neg_pass+1))
+  else
+    echo "FAIL(neg): $f (vm=$vm_rc nat=$nat_rc)"
+    neg_fail=$((neg_fail+1))
+  fi
+done
+
 echo "----"
-echo "pass=$pass fail=$fail new_references=$new"
-[ "$fail" -eq 0 ]
+echo "pass=$pass fail=$fail neg_ok=$neg_pass neg_fail=$neg_fail new_references=$new"
+[ "$fail" -eq 0 ] && [ "$neg_fail" -eq 0 ]
