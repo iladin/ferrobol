@@ -41,6 +41,16 @@ impl Parser {
         format!("line {}: {}", ln, m)
     }
 
+    /// Source line of the token the parser is currently sitting on
+    /// (0 when the token list is empty).
+    fn cur_line(&self) -> u32 {
+        self.lines
+            .get(self.pos)
+            .or_else(|| self.lines.last())
+            .copied()
+            .unwrap_or(0)
+    }
+
     fn peek(&self) -> &Tok {
         self.toks.get(self.pos).unwrap_or(&Tok::Eof)
     }
@@ -686,10 +696,11 @@ impl Parser {
         Ok(items)
     }
 
-    fn parse_procedure(&mut self) -> Result<Vec<(String, Vec<Stmt>)>, String> {
-        let mut paragraphs: Vec<(String, Vec<Stmt>)> = Vec::new();
+    fn parse_procedure(&mut self) -> Result<Vec<(String, Vec<Stmt>, Vec<u32>)>, String> {
+        let mut paragraphs: Vec<(String, Vec<Stmt>, Vec<u32>)> = Vec::new();
         let mut cur_name = String::new();
         let mut cur_body: Vec<Stmt> = Vec::new();
+        let mut cur_lines: Vec<u32> = Vec::new();
 
         while !matches!(self.peek(), Tok::Eof) {
             // paragraph header: non-keyword word followed by '.'
@@ -697,7 +708,9 @@ impl Parser {
                 let is_kw = STMT_KEYWORDS.contains(&w.as_str());
                 if !is_kw && matches!(self.peek_at(1), Tok::Dot) {
                     if !cur_body.is_empty() || !cur_name.is_empty() {
-                        paragraphs.push((std::mem::take(&mut cur_name), std::mem::take(&mut cur_body)));
+                        paragraphs.push((std::mem::take(&mut cur_name),
+                                         std::mem::take(&mut cur_body),
+                                         std::mem::take(&mut cur_lines)));
                     }
                     cur_name = w.clone();
                     self.eat();
@@ -709,15 +722,17 @@ impl Parser {
                 self.eat();
                 continue;
             }
+            let ln = self.cur_line();
             let s = self.statement()?;
             cur_body.push(s);
+            cur_lines.push(ln);
             self.eat_dot(); // end of sentence
         }
         if !cur_body.is_empty() || !cur_name.is_empty() {
-            paragraphs.push((cur_name, cur_body));
+            paragraphs.push((cur_name, cur_body, cur_lines));
         }
         if paragraphs.is_empty() {
-            paragraphs.push(("MAIN".into(), Vec::new()));
+            paragraphs.push(("MAIN".into(), Vec::new(), Vec::new()));
         }
         if paragraphs[0].0.is_empty() {
             paragraphs[0].0 = "MAIN".into();

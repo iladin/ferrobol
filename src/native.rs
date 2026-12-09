@@ -51,7 +51,7 @@ const HELPERS: &[(&str, &[ir::Type], Option<ir::Type>)] = &[
     ("rt_find",         &[I64, I64, I64, I64, I64], Some(I64)),
     ("rt_trim_len",     &[I64, I64], Some(I64)),
     ("rt_cat_part",     &[I64, I64, I64, I64, I64, I64, I64, I64], Some(I64)),
-    ("rt_err",          &[I64, I64], None),
+    ("rt_err",          &[I64, I64, I64], None),
 ];
 
 struct Nat {
@@ -578,15 +578,51 @@ impl Nat {
                 cx.retn(r);
             })?;
 
-        // rt_err(msgptr, msglen)
+        // rt_err(msgptr, msglen, line): prints "runtime error: <msg> (line N)"
         let sig = self.sig_of("rt_err");
         self.build_fn("rt_err", Linkage::Local, &sig,
-            &[], &[("rt_print_bytes", self.fids["rt_print_bytes"]),
-                   ("rt_flush", self.fids["rt_flush"]),
-                   ("exit", self.f_exit)],
+            &["errpre", "errmid", "errend", "errnum"],
+            &[("rt_print_bytes", self.fids["rt_print_bytes"]),
+              ("rt_flush", self.fids["rt_flush"]),
+              ("exit", self.f_exit)],
             &|cx: &mut Cx| {
-                let p = cx.param(0); let n = cx.param(1);
+                let p = cx.param(0); let n = cx.param(1); let ln = cx.param(2);
+                cx.call("rt_print_bytes", &[cx.sym("errpre"), cx.c(15)]);
                 cx.call("rt_print_bytes", &[p, n]);
+                cx.call("rt_print_bytes", &[cx.sym("errmid"), cx.c(7)]);
+                // decimal digits of ln, least-significant first in errnum
+                let v = cx.var(); let k = cx.var(); let j = cx.var();
+                cx.dvar(v, ln);
+                cx.dvar(k, cx.c(0));
+                cx.dvar(j, cx.c(0));
+                let zb = cx.blk(); let cc = cx.blk(); let cb = cx.blk();
+                let cd = cx.blk();
+                cx.brif(cx.icmp(IntCC::Equal, ln, cx.c(0)), zb, cc);
+                cx.at(zb);
+                cx.stb(cx.sym("errnum"), cx.c(48));
+                cx.dvar(k, cx.c(1));
+                cx.br(cd);
+                cx.at(cc);
+                cx.brif(cx.icmp(IntCC::SignedGreaterThan, cx.uvar(v), cx.c(0)), cb, cd);
+                cx.at(cb);
+                let q = cx.srem(cx.uvar(v), cx.c(10));
+                cx.stb(cx.iadd(cx.sym("errnum"), cx.uvar(k)), cx.iadd(cx.c(48), q));
+                cx.dvar(k, cx.iadd(cx.uvar(k), cx.c(1)));
+                cx.dvar(v, cx.sdiv(cx.uvar(v), cx.c(10)));
+                cx.br(cc);
+                cx.at(cd);
+                // print them back-to-front: errnum[k-1-j], j = 0..k
+                let pc2 = cx.blk(); let pb = cx.blk(); let pe = cx.blk();
+                cx.br(pc2);
+                cx.at(pc2);
+                cx.brif(cx.icmp(IntCC::SignedLessThan, cx.uvar(j), cx.uvar(k)), pb, pe);
+                cx.at(pb);
+                let idx = cx.isub(cx.isub(cx.uvar(k), cx.c(1)), cx.uvar(j));
+                cx.call("rt_print_bytes", &[cx.iadd(cx.sym("errnum"), idx), cx.c(1)]);
+                cx.dvar(j, cx.iadd(cx.uvar(j), cx.c(1)));
+                cx.br(pc2);
+                cx.at(pe);
+                cx.call("rt_print_bytes", &[cx.sym("errend"), cx.c(2)]);
                 cx.call("rt_flush", &[]);
                 cx.call("exit", &[cx.c32(1)]);
                 cx.ret();
@@ -996,6 +1032,11 @@ impl Nat {
         self.def_data("pow10", Linkage::Local, false, pow10)?;
         self.def_data("space", Linkage::Local, false, vec![32])?;
         self.def_zeroinit("errmsg", 128)?;
+        // rt_err diagnostics: "runtime error: <msg> (line N)"
+        self.def_data("errpre", Linkage::Local, false, b"runtime error: ".to_vec())?;
+        self.def_data("errmid", Linkage::Local, false, b" (line ".to_vec())?;
+        self.def_data("errend", Linkage::Local, false, b")\n".to_vec())?;
+        self.def_zeroinit("errnum", 24)?;
 
         // ---- runtime helpers ----
         for (name, _, _) in HELPERS {
@@ -1729,7 +1770,8 @@ impl Nat {
                             cx.at(errb);
                             cx.call("rt_err",
                                 &[cx.iadd(cx.sym("strs"), cx.c(strs[0].0 as i64)),
-                                  cx.c(strs[0].1 as i64)]);
+                                  cx.c(strs[0].1 as i64),
+                                  cx.c(comp.lines.get(i).copied().unwrap_or(0) as i64)]);
                             cx.retn(cx.c(1));
                             cx.at(okb);
                             let sl = &vars[*base];
@@ -1767,7 +1809,8 @@ impl Nat {
                             cx.at(errb);
                             cx.call("rt_err",
                                 &[cx.iadd(cx.sym("strs"), cx.c(strs[0].0 as i64)),
-                                  cx.c(strs[0].1 as i64)]);
+                                  cx.c(strs[0].1 as i64),
+                                  cx.c(comp.lines.get(i).copied().unwrap_or(0) as i64)]);
                             cx.retn(cx.c(1));
                             cx.at(okb);
                             let sl = &vars[*base];
@@ -1833,7 +1876,8 @@ impl Nat {
                                     cx.at(zb);
                                     cx.call("rt_err",
                                         &[cx.iadd(cx.sym("strs"), cx.c(strs[1].0 as i64)),
-                                          cx.c(strs[1].1 as i64)]);
+                                          cx.c(strs[1].1 as i64),
+                                          cx.c(comp.lines.get(i).copied().unwrap_or(0) as i64)]);
                                     cx.retn(cx.c(1)); // never returns (ExitProcess)
                                     cx.at(db);
                                     let q = cx.sdiv(cx.imul(a, cx.c(100)), b);
@@ -1880,7 +1924,8 @@ impl Nat {
                                     // fall-through block still lowers.
                                     cx.call("rt_err",
                                         &[cx.iadd(cx.sym("strs"), cx.c(strs[2].0 as i64)),
-                                          cx.c(strs[2].1 as i64)]);
+                                          cx.c(strs[2].1 as i64),
+                                          cx.c(comp.lines.get(i).copied().unwrap_or(0) as i64)]);
                                     cx.c(0)
                                 }
                             };
@@ -1925,7 +1970,8 @@ impl Nat {
                                     // pattern as division by zero
                                     cx.call("rt_err",
                                         &[cx.iadd(cx.sym("strs"), cx.c(strs[3].0 as i64)),
-                                          cx.c(strs[3].1 as i64)]);
+                                          cx.c(strs[3].1 as i64),
+                                          cx.c(comp.lines.get(i).copied().unwrap_or(0) as i64)]);
                                     cx.retn(cx.c(1));
                                 }
                             }
@@ -1956,7 +2002,8 @@ impl Nat {
                                 StTy::Str(_) => {
                                     cx.call("rt_err",
                                         &[cx.iadd(cx.sym("strs"), cx.c(strs[3].0 as i64)),
-                                          cx.c(strs[3].1 as i64)]);
+                                          cx.c(strs[3].1 as i64),
+                                          cx.c(comp.lines.get(i).copied().unwrap_or(0) as i64)]);
                                     cx.retn(cx.c(1));
                                 }
                             }
@@ -2031,7 +2078,8 @@ impl Nat {
                             cx.at(errb);
                             cx.call("rt_err",
                                 &[cx.iadd(cx.sym("strs"), cx.c(strs[0].0 as i64)),
-                                  cx.c(strs[0].1 as i64)]);
+                                  cx.c(strs[0].1 as i64),
+                                  cx.c(comp.lines.get(i).copied().unwrap_or(0) as i64)]);
                             cx.retn(cx.c(1));
                             cx.at(okb);
                             let sl = &vars[*base];
@@ -2069,10 +2117,11 @@ impl Nat {
                         Ins::Halt => {
                             cx.br(tgt[n]);
                         }
-                        Ins::Raise(i) => {
+                        Ins::Raise(si) => {
                             cx.call("rt_err",
-                                &[cx.iadd(cx.sym("strs"), cx.c(strs[*i].0 as i64)),
-                                  cx.c(strs[*i].1 as i64)]);
+                                &[cx.iadd(cx.sym("strs"), cx.c(strs[*si].0 as i64)),
+                                  cx.c(strs[*si].1 as i64),
+                                  cx.c(comp.lines.get(i).copied().unwrap_or(0) as i64)]);
                             cx.retn(cx.c(1));
                         }
                         Ins::Cond88(ci) => {
@@ -2134,7 +2183,10 @@ impl Nat {
                                 // STATUS area present: record "35" (not found)
                                 Some(a) => cx.st2(a, b'3', b'5'),
                                 // otherwise report the file name and exit(1)
-                                None => { cx.call("rt_err", &[fname, cx.c(len as i64)]); }
+                                None => {
+                                    cx.call("rt_err", &[fname, cx.c(len as i64),
+                                        cx.c(comp.lines.get(i).copied().unwrap_or(0) as i64)]);
+                                }
                             }
                             cx.br(doneb);
                             cx.at(okb);

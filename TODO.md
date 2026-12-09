@@ -1,7 +1,7 @@
 # Ferrobol — status & next ideas
 
 ## Status (green)
-- 36-program suite passes on both backends (stack VM + Cranelift native .exe), output identical; negative tests live in neg/ (must exit 1).
+- 38-program suite passes on both backends (stack VM + Cranelift native .exe), output identical; negative tests live in neg/ (must exit 1) and are automated in scripts/run_tests.sh. GitHub Actions CI (.github/workflows/test.yml) runs build + the whole suite on every push (windows-latest; GNU toolchain via rust-toolchain.toml).
 - Dual backends: `ferrobol prog.cbl` (VM), `ferrobol prog.cbl --native` (standalone exe via rust-lld).
 - Constant folding with jump/call target remapping (bytecode.rs: fold_constants).
 - Intrinsics: LENGTH, INTEGER, MAX, MIN, SUM, MEAN, NUMVAL (numeric results scaled ×100).
@@ -20,6 +20,8 @@
 - Nested (multi-dimensional) OCCURS tables: `GRID OCCURS 3 TIMES OCCURS 4 TIMES`, accessed `GRID(I,J)` or `GRID(I)(J)`; per-dimension bounds checks via the new Ins::Raise opcode; flat index `1 + sum (idx_j-1)*stride_j` composed in codegen (VM/native subscript opcodes unchanged); tests nested.cbl, chained.cbl, neg/oob.cbl
 
 - Native basic-block merging: consecutive non-terminating instructions share one Cranelift block; blocks start only at terminators, branch targets, and post-call; the Ret dispatch table is restricted to real call sites (fixes a dominance bug where fall-through edges broke raw values). Perf-neutral vs the pre-merge build (cranelift already folded fall-through pairs) — kept for the cleaner CFG (~1/3 the blocks). FERROBOL_DUMP=1 dumps text IR for debugging.
+- Line-numbered diagnostics: every runtime error reports its source line on BOTH backends, byte-identically: `runtime error: division by zero (line 9)`. The parser records a line per paragraph statement; codegen carries a parallel `Compiled.lines` table through constant folding and DCE; the VM wraps run() to annotate the faulting pc; native rt_err grew a third `line` argument and now prints the "runtime error:" prefix itself (parity with the VM). Granularity: statements nested in IF/PERFORM/EVALUATE/AT-END bodies report the enclosing statement's line. Tests: errline.cbl (straight-line), lineloop.cbl (error inside a PERFORM loop).
+- Repo hygiene: MIT LICENSE (Daniel Silverman), README CI badge, negative-test automation in run_tests.sh (every neg/*.cbl must exit non-zero on both backends).
 
 ## Next ideas (pick one)
 - REDEFINES on OCCURS tables (needs per-element alias propagation).
@@ -28,6 +30,8 @@
 
 ## Gotchas learned
 - Paragraph code is emitted per-chunk and concatenated; branch targets patched directly with paragraph-local positions are WRONG — always register fixups (Target::Label + new_label) so the layout bases get added.
+- Compiled.lines must stay parallel to Compiled.ins: remap it in BOTH fold_constants and dce (first old instruction landing on a slot claims its line).
+- rt_err takes 3 args (msgptr, msglen, line) since the diagnostics change — a missed call site fails the Cranelift verifier at compile time, not at runtime (grep `cx.call("rt_err"` when touching signatures).
 - native.rs Ins arms run in () context — emit rt_err+retn(cx.c(1)), never Rust `return Err`.
 - cranelift IntCC: SignedGreaterThan/SignedLessThan (no GreaterThan).
 - All numerics scaled ×100 — LENGTH-style results need ×100.

@@ -114,9 +114,11 @@ folded so its runtime check is preserved.
   pops it (or halts/falls through when the call stack is empty), which
   mirrors COBOL's fall-through paragraph behavior.
 - Runtime errors (type mismatches, div-by-zero, unknown identifiers)
-  are reported as `runtime error: ...` with exit code 1. Parse and lex
-  errors carry the source line: `parse error: line 10: unknown
-  statement 'THIS'`.
+  are reported as `runtime error: ... (line N)` with exit code 1 —
+  byte-identical on both backends (statements nested inside an
+  `IF`/`PERFORM`/`EVALUATE` body report the enclosing statement's
+  line). Parse and lex errors carry the source line too:
+  `parse error: line 10: unknown statement 'THIS'`.
 - The VM and the native backend produce **byte-identical output** for
   every program in the test suite.
 

@@ -1,0 +1,2 @@
+compiled ERRLINE (3 data items, 1 paragraphs, 5 instructions)
+runtime error: division by zero (line 9)

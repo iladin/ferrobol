@@ -177,6 +177,7 @@ pub struct Program {
     pub program_id: String,
     pub data: Vec<DataItem>,
     pub files: Vec<FileDecl>,
-    pub paragraphs: Vec<(String, Vec<Stmt>)>,
+    /// (paragraph name, statements, source line of each statement)
+    pub paragraphs: Vec<(String, Vec<Stmt>, Vec<u32>)>,
 }
 

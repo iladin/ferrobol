@@ -122,6 +122,8 @@ pub struct VarDecl {
 #[derive(Debug)]
 pub struct Compiled {
     pub ins: Vec<Ins>,
+    /// Source line for each instruction (parallel to `ins`); 0 = unknown.
+    pub lines: Vec<u32>,
     pub strs: Vec<String>,
     pub vars: Vec<VarDecl>,
     pub cond88: Vec<Cond88Def>,
@@ -143,17 +145,22 @@ struct CG {
     file_status: HashMap<usize, usize>,  // file slot -> STATUS area var slot
     // current paragraph being generated
     pub ins: Vec<Ins>,
+    /// Parallel to `ins`: source line recorded at emit time.
+    pub lines: Vec<u32>,
+    /// Line of the statement currently being generated.
+    pub cur_line: u32,
     fixups: Vec<(usize, Target)>,          // (local ins index, target)
     label_defs: HashMap<usize, (usize, usize)>, // label -> (para idx, local pos)
     cur_par: usize,
     next_label: usize,
-    // completed paragraphs: (ins, fixups)
-    done: Vec<(Vec<Ins>, Vec<(usize, usize, Target)>)>, // fixup: (par, local, target)
+    // completed paragraphs: (ins, lines, fixups)
+    done: Vec<(Vec<Ins>, Vec<u32>, Vec<(usize, usize, Target)>)>, // fixup: (par, local, target)
 }
 
 impl CG {
     fn emit(&mut self, i: Ins) {
         self.ins.push(i);
+        self.lines.push(self.cur_line);
     }
     fn here(&self) -> usize {
         self.ins.len()
@@ -458,8 +465,11 @@ impl CG {
         }
     }
 
-    fn gen_stmts(&mut self, stmts: &[Stmt]) -> Result<(), String> {
-        for s in stmts {
+    fn gen_stmts(&mut self, stmts: &[Stmt], lines: &[u32]) -> Result<(), String> {
+        for (k, s) in stmts.iter().enumerate() {
+            if let Some(&ln) = lines.get(k) {
+                self.cur_line = ln;
+            }
             self.gen_stmt(s)?;
         }
         Ok(())
@@ -578,16 +588,16 @@ impl CG {
                     let lend = self.next_label;
                     self.next_label += 1;
                     self.jmp_op(Ins::JmpF, Target::Label(lend));
-                    self.gen_stmts(then_body)?;
+                    self.gen_stmts(then_body, &[])?;
                     self.label_defs.insert(lend, (self.cur_par, self.here()));
                 } else {
                     let lelse = self.new_label();
                     let lend = self.new_label();
                     self.jmp_op(Ins::JmpF, Target::Label(lelse));
-                    self.gen_stmts(then_body)?;
+                    self.gen_stmts(then_body, &[])?;
                     self.jmp(Target::Label(lend));
                     self.label_defs.insert(lelse, (self.cur_par, self.here()));
-                    self.gen_stmts(else_body)?;
+                    self.gen_stmts(else_body, &[])?;
                     self.label_defs.insert(lend, (self.cur_par, self.here()));
                 }
             }
@@ -638,7 +648,7 @@ impl CG {
                     let lend = self.next_label;
                     self.next_label += 1;
                     self.jmp_op(Ins::JmpT, Target::Label(lend));
-                    self.gen_stmts(at_end)?;
+                    self.gen_stmts(at_end, &[])?;
                     self.label_defs.insert(lend, (self.cur_par, self.here()));
                 }
             }
@@ -744,11 +754,11 @@ impl CG {
                     }
                 }
                 // nothing matched: fall into OTHER (if any), then end
-                self.gen_stmts(other)?;
+                self.gen_stmts(other, &[])?;
                 self.jmp(Target::Label(lend));
                 for (lw, (_, body)) in when_labs.iter().zip(whens.iter()) {
                     self.label_defs.insert(*lw, (self.cur_par, self.here()));
-                    self.gen_stmts(body)?;
+                    self.gen_stmts(body, &[])?;
                     self.jmp(Target::Label(lend));
                 }
                 self.label_defs.insert(lend, (self.cur_par, self.here()));
@@ -848,7 +858,7 @@ impl CG {
                 self.emit(Ins::Cmp(CmpOp::Lt));
                 let lend = self.new_label();
                 self.jmp_op(Ins::JmpF, Target::Label(lend));
-                self.gen_stmts(body)?;
+                self.gen_stmts(body, &[])?;
                 self.emit(Ins::LoadVar(ctr));
                 self.emit(Ins::PushNum(100));
                 self.emit(Ins::Add);
@@ -863,7 +873,7 @@ impl CG {
                 self.gen_cond(cond)?;
                 let lend = self.new_label();
                 self.jmp_op(Ins::JmpT, Target::Label(lend));
-                self.gen_stmts(body)?;
+                self.gen_stmts(body, &[])?;
                 self.jmp(Target::Label(lstart));
                 self.label_defs.insert(lend, (self.cur_par, self.here()));
             }
@@ -893,7 +903,7 @@ fn try_fold_num(x: i64, y: i64, op: &Ins) -> Option<i64> {
 /// arithmetic ops that combine them, cascading over whole chains of
 /// literal arithmetic (e.g. `2*3 + 4*5 - 10/2` becomes one constant).
 /// Jump/call targets are remapped because instructions are removed.
-fn fold_constants(ins: &mut Vec<Ins>) {
+fn fold_constants(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) {
     let snap = ins.clone();
     let n = snap.len();
     let mut map = vec![0usize; n]; // old index -> new index
@@ -944,6 +954,15 @@ fn fold_constants(ins: &mut Vec<Ins>) {
         }
         i += 1;
     }
+    // carry the line table through: the first old instruction that lands
+    // on a new slot claims its line
+    let mut nl = vec![0u32; out.len()];
+    for (oi, &m) in map.iter().enumerate() {
+        if m < nl.len() && nl[m] == 0 {
+            nl[m] = lines[oi];
+        }
+    }
+    *lines = nl;
     *ins = out;
     // remap instruction-index operands (jumps and paragraph calls)
     for j in ins.iter_mut() {
@@ -1024,7 +1043,7 @@ pub fn compile(prog: &Program) -> Result<Compiled, String> {
         }
     }
     let mut para_map: HashMap<String, usize> = HashMap::new();
-    for (i, (name, _)) in prog.paragraphs.iter().enumerate() {
+    for (i, (name, _, _)) in prog.paragraphs.iter().enumerate() {
         para_map.insert(name.clone(), i);
     }
 
@@ -1048,7 +1067,7 @@ pub fn compile(prog: &Program) -> Result<Compiled, String> {
             "subscript out of range".to_string(),
             "division by zero".to_string(),
             "type mismatch in comparison".to_string(),
-            "runtime error".to_string(),
+            "type mismatch in function".to_string(),
         ],
         var_index,
         groups,
@@ -1060,6 +1079,8 @@ pub fn compile(prog: &Program) -> Result<Compiled, String> {
         rec_file,
         file_status,
         ins: Vec::new(),
+        lines: Vec::new(),
+        cur_line: 1,
         fixups: Vec::new(),
         label_defs: HashMap::new(),
         cur_par: 0,
@@ -1094,27 +1115,33 @@ pub fn compile(prog: &Program) -> Result<Compiled, String> {
         }
     }
 
-    for (pi, (_, body)) in prog.paragraphs.iter().enumerate() {
+    for (pi, (_, body, body_lines)) in prog.paragraphs.iter().enumerate() {
         cg.cur_par = pi;
         cg.ins = Vec::new();
+        cg.lines = Vec::new();
         cg.fixups = Vec::new();
-        cg.gen_stmts(body)?;
+        cg.cur_line = body_lines.first().copied().unwrap_or(1);
+        cg.gen_stmts(body, body_lines)?;
         cg.emit(Ins::Ret);
         let fixups_with_par: Vec<(usize, usize, Target)> =
             cg.fixups.iter().map(|(i, t)| (pi, *i, t.clone())).collect();
-        cg.done.push((std::mem::take(&mut cg.ins), fixups_with_par));
+        let chunk_ins = std::mem::take(&mut cg.ins);
+        let chunk_lines = std::mem::take(&mut cg.lines);
+        cg.done.push((chunk_ins, chunk_lines, fixups_with_par));
     }
 
     // layout
     let mut ins: Vec<Ins> = Vec::new();
+    let mut lines: Vec<u32> = Vec::new();
     let mut bases = Vec::new();
-    for (para_ins, _) in &cg.done {
+    for (para_ins, para_lines, _) in &cg.done {
         bases.push(ins.len());
         ins.extend(para_ins.iter().cloned());
+        lines.extend(para_lines.iter().copied());
     }
 
     // resolve fixups
-    for (pi, local, target) in cg.done.iter().flat_map(|(_, f)| f.iter().cloned()) {
+    for (pi, local, target) in cg.done.iter().flat_map(|(_, _, f)| f.iter().cloned()) {
         let abs = bases[pi] + local;
         let tgt = match &target {
             Target::Label(l) => match cg.label_defs.get(l) {
@@ -1136,19 +1163,20 @@ pub fn compile(prog: &Program) -> Result<Compiled, String> {
     }
 
     // optimization: constant folding (semantics-preserving)
-    fold_constants(&mut ins);
+    fold_constants(&mut ins, &mut lines);
 
     // optimization: dead code elimination (unreachable after Jmp/Halt)
-    dce(&mut ins);
+    dce(&mut ins, &mut lines);
 
-    Ok(Compiled { ins, strs: cg.strs, vars: cg.var_decls, cond88: cg.cond88_defs })
+    Ok(Compiled { ins, lines, strs: cg.strs, vars: cg.var_decls, cond88: cg.cond88_defs })
 }
 
 // Dead-code elimination: keep instructions reachable from pc 0 or any
 // Jmp/JmpT/JmpF/Call target, then remap branch immediates. Ret is
 // treated as fall-through (conservative); Halt terminates.
-fn dce(ins: &mut Vec<Ins>) {
+fn dce(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) {
     let old = std::mem::take(ins);
+    let old_lines = std::mem::take(lines);
     let n = old.len();
     let mut reach = vec![false; n];
     let mut stack = vec![0usize];
@@ -1170,10 +1198,12 @@ fn dce(ins: &mut Vec<Ins>) {
     }
     let mut map = vec![0usize; n];
     let mut out: Vec<Ins> = Vec::with_capacity(n);
+    let mut ol: Vec<u32> = Vec::with_capacity(n);
     for (i, it) in old.into_iter().enumerate() {
         if reach[i] {
             map[i] = out.len();
             out.push(it);
+            ol.push(old_lines[i]);
         }
     }
     for it in out.iter_mut() {
@@ -1183,6 +1213,7 @@ fn dce(ins: &mut Vec<Ins>) {
         }
     }
     *ins = out;
+    *lines = ol;
 }
 
 // ============================== Disassembler ==============================

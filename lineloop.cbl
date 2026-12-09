@@ -1,0 +1,12 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. LINELOOP.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 I PIC 99 VALUE 0.
+       01 Z PIC 99 VALUE 0.
+       PROCEDURE DIVISION.
+           PERFORM UNTIL I > 2
+               ADD 1 TO I
+               DIVIDE I BY Z GIVING I
+           END-PERFORM
+           STOP RUN.

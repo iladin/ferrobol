@@ -385,6 +385,20 @@ impl<'a> VM<'a> {
     }
 
     pub fn run(&mut self) -> Result<(), String> {
+        match self.run_inner() {
+            Err(e) => {
+                // pc was already advanced past the faulting instruction
+                let pc = self.pc.saturating_sub(1);
+                match self.comp.lines.get(pc).copied() {
+                    Some(ln) if ln > 0 => Err(format!("{} (line {})", e, ln)),
+                    _ => Err(e),
+                }
+            }
+            Ok(()) => Ok(()),
+        }
+    }
+
+    fn run_inner(&mut self) -> Result<(), String> {
         loop {
             if self.pc >= self.comp.ins.len() {
                 return Ok(());
