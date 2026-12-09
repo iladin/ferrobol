@@ -19,12 +19,12 @@
 - Dead-code elimination: unreachable code removed (BFS reachability from pc 0 + jump/call targets), branch targets remapped; test dead.cbl
 - Nested (multi-dimensional) OCCURS tables: `GRID OCCURS 3 TIMES OCCURS 4 TIMES`, accessed `GRID(I,J)` or `GRID(I)(J)`; per-dimension bounds checks via the new Ins::Raise opcode; flat index `1 + sum (idx_j-1)*stride_j` composed in codegen (VM/native subscript opcodes unchanged); tests nested.cbl, chained.cbl, neg/oob.cbl
 
+- Native basic-block merging: consecutive non-terminating instructions share one Cranelift block; blocks start only at terminators, branch targets, and post-call; the Ret dispatch table is restricted to real call sites (fixes a dominance bug where fall-through edges broke raw values). Perf-neutral vs the pre-merge build (cranelift already folded fall-through pairs) — kept for the cleaner CFG (~1/3 the blocks). COBOLC_DUMP=1 dumps text IR for debugging.
+
 ## Next ideas (pick one)
-- Native basic-block merging for speed (currently one Cranelift block per instruction).
 - REDEFINES on OCCURS tables (needs per-element alias propagation).
 - Zoned-decimal byte-level REDEFINES semantics (current model converts values).
 - SET with multiple targets (`SET a, b TO n`) and POINTER usage.
-- NOTE: reference files (*_vm.txt / *_nat2.txt) are uncommitted; they were stale (pre-DCE instruction counts) and were regenerated 2026-12-08 — commit them.
 
 ## Gotchas learned
 - Paragraph code is emitted per-chunk and concatenated; branch targets patched directly with paragraph-local positions are WRONG — always register fixups (Target::Label + new_label) so the layout bases get added.

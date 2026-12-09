@@ -1,5 +1,8 @@
 # cobolc — a COBOL compiler in Rust
 
+**🌐 Live site:** [iladin.github.io/cobolc-rs](https://iladin.github.io/cobolc-rs/)
+— features, demo output & benchmarks
+
 A single-crate, zero-dependency compiler for a practical subset of
 COBOL. It has **two backends**:
 
@@ -132,16 +135,16 @@ folded so its runtime check is preserved.
 
 `bench.cbl` runs a 10,000,000-iteration loop (`ADD` + `COMPUTE`):
 
-| | wall time per run | per iteration |
+| | wall time | per iteration |
 |---|---|---|
-| bytecode VM | ~320 ms | ~32 ns |
-| native exe (Cranelift) | ~36 ms | ~4 ns |
+| bytecode VM (compile + run) | ~350 ms | ~35 ns |
+| native exe (run only) | ~25 ms | ~2.5 ns |
 
-The native backend is roughly 10x faster end-to-end (both numbers
-include process startup). `cobolc --native` compiles and links a
-standalone PE executable in ~80 ms with no MSVC or MinGW installation
-— it uses `rust-lld` and a self-contained kernel32 import library
-from the Rust GNU toolchain.
+The native backend is ~14x faster on the loop itself; the full
+compile + link + run pipeline takes ~130 ms end-to-end. `cobolc --native`
+compiles and links a standalone PE executable in ~100 ms with no MSVC
+or MinGW installation — it uses `rust-lld` and a self-contained
+kernel32 import library from the Rust GNU toolchain.
 
 ## Files
 

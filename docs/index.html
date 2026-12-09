@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cobolc — a COBOL compiler written in Rust</title>
+<meta name="description" content="cobolc compiles a practical subset of COBOL to stack bytecode (built-in VM) or native x64 machine code via Cranelift — standalone Windows .exe in ~100 ms, no runtime, no MSVC, no MinGW.">
+<meta name="theme-color" content="#0a0e14">
+<meta property="og:title" content="cobolc — a COBOL compiler written in Rust">
+<meta property="og:description" content="Two backends, one frontend: stack bytecode VM + Cranelift native x64. Byte-identical output across 37 test programs.">
+<meta property="og:type" content="website">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d1420'/%3E%3Ctext x='6' y='23' font-family='monospace' font-size='17' font-weight='bold' fill='%233ddc84'%3E%26gt;_%3C/text%3E%3C/svg%3E">
+<style>
+:root{
+  --bg:#0a0e14; --panel:#0f1522; --panel2:#0d1320; --border:#1d2739; --border2:#26334a;
+  --text:#e6edf3; --muted:#8b98a9; --green:#3ddc84; --cyan:#22d3ee; --amber:#fbbf24;
+  --red:#ff7b72; --blue:#79c0ff; --purple:#d2a8ff; --str:#a5d6ff;
+  --mono:"Cascadia Code","Fira Code",ui-monospace,Consolas,"SF Mono",Menlo,monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{
+  background:var(--bg); color:var(--text); font-family:var(--sans);
+  line-height:1.6; -webkit-font-smoothing:antialiased;
+  background-image:
+    radial-gradient(1100px 500px at 15% -10%, rgba(61,220,132,.07), transparent 60%),
+    radial-gradient(900px 450px at 90% 0%, rgba(34,211,238,.05), transparent 55%);
+  background-repeat:no-repeat;
+}
+::selection{background:rgba(61,220,132,.3)}
+.wrap{max-width:1100px;margin:0 auto;padding:0 24px}
+section{padding:72px 0;scroll-margin-top:70px}
+.kicker{font-family:var(--mono);color:var(--green);font-size:.85rem;letter-spacing:.12em;text-transform:uppercase;margin-bottom:10px}
+h2{font-size:clamp(1.6rem,3.4vw,2.2rem);letter-spacing:-.02em;margin-bottom:14px}
+.lead{color:var(--muted);max-width:640px;margin-bottom:36px}
+a{color:var(--cyan);text-decoration:none}
+a:hover{text-decoration:underline}
+
+/* ---------- nav ---------- */
+nav{position:sticky;top:0;z-index:50;background:rgba(10,14,20,.82);backdrop-filter:blur(10px);border-bottom:1px solid var(--border)}
+nav .wrap{display:flex;align-items:center;gap:26px;height:58px}
+.logo{font-family:var(--mono);font-weight:700;font-size:1.05rem;color:var(--text);display:flex;align-items:center;gap:8px}
+.logo:hover{text-decoration:none}
+.logo .ps1{color:var(--green)}
+.logo .cur{display:inline-block;width:9px;height:1.15em;background:var(--green);animation:blink 1.1s steps(1) infinite;vertical-align:text-bottom}
+@keyframes blink{50%{opacity:0}}
+nav .links{margin-left:auto;display:flex;gap:22px;align-items:center}
+nav .links a{color:var(--muted);font-size:.92rem}
+nav .links a:hover{color:var(--text);text-decoration:none}
+.gh-btn{border:1px solid var(--border2);border-radius:8px;padding:6px 14px;color:var(--text)!important;font-family:var(--mono);font-size:.85rem}
+.gh-btn:hover{border-color:var(--green)}
+
+/* ---------- hero ---------- */
+.hero{padding:88px 0 64px}
+.hero .wrap{display:grid;grid-template-columns:1.05fr .95fr;gap:48px;align-items:center}
+h1{font-size:clamp(2.3rem,5vw,3.4rem);line-height:1.12;letter-spacing:-.03em;margin-bottom:18px}
+h1 .grad{background:linear-gradient(100deg,var(--green),var(--cyan));-webkit-background-clip:text;background-clip:text;color:transparent}
+.tagline{color:var(--muted);font-size:1.08rem;max-width:520px;margin-bottom:22px}
+.tagline strong{color:var(--text);font-weight:600}
+.badges{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:28px}
+.badge{font-family:var(--mono);font-size:.75rem;color:var(--muted);border:1px solid var(--border);border-radius:999px;padding:4px 12px;background:var(--panel2)}
+.cta{display:flex;gap:12px;flex-wrap:wrap}
+.btn{display:inline-block;border-radius:9px;padding:11px 22px;font-weight:600;font-size:.95rem}
+.btn:hover{text-decoration:none;transform:translateY(-1px)}
+.btn-primary{background:var(--green);color:#06281a}
+.btn-ghost{border:1px solid var(--border2);color:var(--text)}
+.btn-ghost:hover{border-color:var(--green)}
+
+/* ---------- terminal ---------- */
+.term{background:var(--panel2);border:1px solid var(--border);border-radius:12px;overflow:hidden;box-shadow:0 24px 60px -24px rgba(0,0,0,.7)}
+.term-bar{display:flex;align-items:center;gap:8px;padding:10px 14px;background:#101827;border-bottom:1px solid var(--border)}
+.dot{width:11px;height:11px;border-radius:50%}
+.dot.r{background:#ff5f56}.dot.y{background:#ffbd2e}.dot.g{background:#27c93f}
+.term-title{margin-left:8px;font-family:var(--mono);font-size:.75rem;color:var(--muted)}
+.term pre{padding:16px 18px;font-family:var(--mono);font-size:.82rem;line-height:1.65;overflow-x:auto;color:#c9d4e0}
+.term .p{color:var(--green);font-weight:700}
+.term .cmd{color:var(--text)}
+.term .dim{color:var(--muted)}
+.term .ok{color:var(--green)}
+
+/* ---------- stats ---------- */
+.stats{border-top:1px solid var(--border);border-bottom:1px solid var(--border);background:rgba(15,21,34,.5)}
+.stats .wrap{display:grid;grid-template-columns:repeat(6,1fr);gap:18px;padding:30px 24px}
+.stat{text-align:center}
+.stat b{display:block;font-family:var(--mono);font-size:1.45rem;color:var(--green);letter-spacing:-.02em}
+.stat span{font-size:.78rem;color:var(--muted)}
+
+/* ---------- pipeline ---------- */
+.pipe{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:10px;margin-top:8px}
+.pnode{font-family:var(--mono);font-size:.82rem;background:var(--panel);border:1px solid var(--border2);border-radius:9px;padding:10px 16px;color:var(--text);white-space:nowrap}
+.pnode small{display:block;color:var(--muted);font-size:.68rem;margin-top:2px}
+.pnode.hot{border-color:rgba(61,220,132,.55);box-shadow:0 0 22px -6px rgba(61,220,132,.35)}
+.pnode.src{border-style:dashed}
+.parr{color:var(--green);font-size:1.1rem;font-family:var(--mono)}
+.pfork{display:flex;flex-direction:column;gap:12px;align-items:stretch}
+.plabel{font-family:var(--mono);font-size:.7rem;color:var(--muted);text-transform:uppercase;letter-spacing:.1em}
+
+/* ---------- feature cards ---------- */
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:22px;transition:transform .15s,border-color .15s}
+.card:hover{transform:translateY(-3px);border-color:rgba(61,220,132,.4)}
+.card .ico{width:42px;height:42px;border-radius:10px;background:var(--panel2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;font-size:1.25rem;margin-bottom:14px}
+.card h3{font-size:1.02rem;margin-bottom:6px}
+.card p{color:var(--muted);font-size:.9rem}
+.card code{font-family:var(--mono);font-size:.82em;color:var(--amber);background:var(--panel2);padding:1px 5px;border-radius:4px}
+
+/* ---------- demo ---------- */
+.demo-grid{display:grid;grid-template-columns:1.05fr .95fr;gap:18px;align-items:start}
+.code{background:var(--panel2);border:1px solid var(--border);border-radius:12px;overflow:hidden}
+.code .term-bar .term-title{color:var(--muted)}
+.code pre{padding:16px 18px;font-family:var(--mono);font-size:.8rem;line-height:1.7;overflow-x:auto;color:#c9d4e0}
+.kw{color:var(--red)}.str{color:var(--str)}.num{color:var(--blue)}.com{color:#7d8a9c;font-style:italic}.para{color:var(--amber)}.pic{color:var(--purple)}.fn{color:var(--cyan)}
+
+/* ---------- perf ---------- */
+.bars{margin:26px 0 10px}
+.brow{display:grid;grid-template-columns:230px 1fr 90px;gap:14px;align-items:center;margin-bottom:14px}
+.blabel{font-family:var(--mono);font-size:.82rem;color:var(--muted);text-align:right}
+.blabel b{color:var(--text);font-weight:600}
+.track{background:#121b2b;border:1px solid var(--border);border-radius:7px;height:30px;overflow:hidden}
+.fill{height:100%;border-radius:6px 0 0 6px;background:linear-gradient(90deg,#2bb56d,var(--green))}
+.fill.cyanline{background:linear-gradient(90deg,#0e7490,var(--cyan))}
+.fill.redline{background:linear-gradient(90deg,#b3434c,var(--red))}
+.bval{font-family:var(--mono);font-size:.9rem;color:var(--text)}
+.note{color:var(--muted);font-size:.85rem;margin-top:16px}
+.note b{color:var(--green)}
+
+/* ---------- language ---------- */
+.lang-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}
+.lang{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:22px}
+.lang h3{font-family:var(--mono);font-size:.85rem;color:var(--green);text-transform:uppercase;letter-spacing:.1em;margin-bottom:12px}
+.lang ul{list-style:none}
+.lang li{color:var(--muted);font-size:.88rem;padding:4px 0 4px 18px;position:relative}
+.lang li::before{content:"›";position:absolute;left:2px;color:var(--green)}
+.lang li code{font-family:var(--mono);font-size:.85em;color:var(--text)}
+
+/* ---------- quickstart ---------- */
+.quick .term pre{font-size:.85rem}
+.quick .cm{color:#7d8a9c}
+
+/* ---------- footer ---------- */
+footer{border-top:1px solid var(--border);padding:34px 0 44px;color:var(--muted);font-size:.85rem}
+footer .wrap{display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;align-items:center}
+footer a{color:var(--muted)}footer a:hover{color:var(--text)}
+footer .mono{font-family:var(--mono)}
+
+@media (max-width:940px){
+  .hero .wrap{grid-template-columns:1fr}
+  .demo-grid{grid-template-columns:1fr}
+  .stats .wrap{grid-template-columns:repeat(3,1fr)}
+  nav .links a:not(.gh-btn){display:none}
+  .brow{grid-template-columns:1fr;gap:4px}
+  .blabel{text-align:left}
+}
+@media (prefers-reduced-motion:reduce){
+  *{animation:none!important;transition:none!important}
+  html{scroll-behavior:auto}
+}
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="wrap">
+    <a class="logo" href="#top"><span class="ps1">&gt;</span> cobolc<span class="cur"></span></a>
+    <div class="links">
+      <a href="#features">Features</a>
+      <a href="#demo">Demo</a>
+      <a href="#perf">Performance</a>
+      <a href="#language">Language</a>
+      <a href="#quickstart">Quick start</a>
+      <a class="gh-btn" href="https://github.com/iladin/cobolc-rs">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<header class="hero" id="top">
+  <div class="wrap">
+    <div>
+      <h1>A <span class="grad">COBOL</span> compiler,<br>written in Rust.</h1>
+      <p class="tagline">One frontend, <strong>two backends</strong>: a stack-bytecode VM for instant runs, and <strong>Cranelift</strong> emitting native x64 machine code — linked into a standalone Windows <code>.exe</code> in ~100&nbsp;ms with <strong>no runtime, no MSVC, no MinGW</strong>.</p>
+      <div class="badges">
+        <span class="badge">Rust</span>
+        <span class="badge">Cranelift</span>
+        <span class="badge">x64 · Windows</span>
+        <span class="badge">zero runtime deps</span>
+        <span class="badge">COBOL-85 subset</span>
+      </div>
+      <div class="cta">
+        <a class="btn btn-primary" href="#quickstart">Get started</a>
+        <a class="btn btn-ghost" href="https://github.com/iladin/cobolc-rs">View source</a>
+      </div>
+    </div>
+    <div class="term">
+      <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="term-title">cobolc — demo.cbl --native</span></div>
+      <pre><span class="p">$</span> <span class="cmd">cobolc demo.cbl --native</span>
+<span class="dim">compiled PAYROLL (10 data items, 1 paragraphs, 78 instructions)</span>
+<span class="ok">=== PAYROLL DEMO ===</span>
+Employee: ADA LOVELACE
+GROSS PAY = 00937.50
+Status: BELOW THRESHOLD
+iteration 001
+iteration 002
+iteration 003
+iteration 004
+iteration 005
+<span class="p">$</span> <span class="cur" style="display:inline-block;width:8px;height:1.05em;background:var(--green);animation:blink 1.1s steps(1) infinite"></span></pre>
+    </div>
+  </div>
+</header>
+
+<div class="stats">
+  <div class="wrap">
+    <div class="stat"><b>2</b><span>backends, one frontend</span></div>
+    <div class="stat"><b>37×2</b><span>test programs × backends</span></div>
+    <div class="stat"><b>100%</b><span>byte-identical output</span></div>
+    <div class="stat"><b>~14×</b><span>native speedup</span></div>
+    <div class="stat"><b>~100ms</b><span>compile + link</span></div>
+    <div class="stat"><b>0</b><span>runtime dependencies</span></div>
+  </div>
+</div>
+
+<section id="pipeline">
+  <div class="wrap">
+    <div class="kicker">// how it works</div>
+    <h2>Source to machine code, one pass each</h2>
+    <p class="lead">The front end is shared: lexing, a recursive-descent parser, a semantic pass, and constant-folding + dead-code-elimination. Codegen then targets either the built-in stack VM or Cranelift IR.</p>
+    <div class="pipe">
+      <div class="pnode src">payroll.cbl<small>source</small></div>
+      <div class="parr">→</div>
+      <div class="pnode">lexer</div>
+      <div class="parr">→</div>
+      <div class="pnode">parser<small>recursive descent</small></div>
+      <div class="parr">→</div>
+      <div class="pnode">semantic pass<small>PIC · VALUE · 88s</small></div>
+      <div class="parr">→</div>
+      <div class="pnode">optimizer<small>fold + DCE</small></div>
+      <div class="parr">→</div>
+      <div class="pfork">
+        <div>
+          <div class="plabel">VM path</div>
+          <div class="pipe" style="justify-content:flex-start;margin-top:4px">
+            <div class="pnode">stack bytecode</div><div class="parr">→</div>
+            <div class="pnode">built-in VM<small>cobolc prog.cbl</small></div>
+          </div>
+        </div>
+        <div>
+          <div class="plabel">native path</div>
+          <div class="pipe" style="justify-content:flex-start;margin-top:4px">
+            <div class="pnode hot">Cranelift IR</div><div class="parr">→</div>
+            <div class="pnode hot">COFF object</div><div class="parr">→</div>
+            <div class="pnode hot">rust-lld</div><div class="parr">→</div>
+            <div class="pnode hot">payroll.exe<small>standalone PE64</small></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="features">
+  <div class="wrap">
+    <div class="kicker">// features</div>
+    <h2>A practical COBOL subset — done properly</h2>
+    <p class="lead">Not a toy grammar: exact decimals, real tables, COBOL operator precedence, and file I/O with FILE STATUS — implemented consistently on <em>both</em> backends.</p>
+    <div class="grid">
+      <div class="card"><div class="ico">⚡</div><h3>Two backends, identical results</h3><p>Run on the bytecode VM or emit a native <code>.exe</code>. All 37 test programs produce <strong>byte-identical output</strong> on both.</p></div>
+      <div class="card"><div class="ico">🔢</div><h3>Exact decimal arithmetic</h3><p>Numerics are <code>i64</code> scaled ×100 — <code>37.50 × 25.00 = 937.50</code> exactly, never a float approximation. <code>ROUNDED</code> rounds half away from zero, per the standard.</p></div>
+      <div class="card"><div class="ico">📊</div><h3>Real OCCURS tables</h3><p>Runtime subscripts <code>T(I)</code>, nested dimensions <code>GRID(I,J)</code>, <code>DEPENDING ON</code> variable bounds — every subscript bounds-checked on both backends.</p></div>
+      <div class="card"><div class="ico">🏷️</div><h3>88-level condition names</h3><p><code>VALUE 1 THRU 9</code>, <code>VALUE "LITERAL"</code> — conditions as first-class citizens in <code>IF</code> and <code>EVALUATE</code>.</p></div>
+      <div class="card"><div class="ico">🔀</div><h3>Compound conditions</h3><p><code>AND</code> / <code>OR</code> / <code>NOT</code> / parentheses with true COBOL precedence, plus <code>IS GREATER THAN</code> style spellings.</p></div>
+      <div class="card"><div class="ico">🔁</div><h3>All the control flow</h3><p><code>PERFORM</code> paragraph / <code>n TIMES</code> / <code>UNTIL</code>, <code>GO TO</code>, <code>EVALUATE … WHEN … ALSO … WHEN OTHER</code>, fall-through paragraphs, <code>GOBACK</code>.</p></div>
+      <div class="card"><div class="ico">✂️</div><h3>String manipulation</h3><p><code>STRING … DELIMITED BY SIZE/SPACE</code>, <code>UNSTRING … TALLYING</code>, <code>INSPECT … REPLACING ALL</code>, <code>LENGTH</code>, <code>NUMVAL</code>.</p></div>
+      <div class="card"><div class="ico">💾</div><h3>File I/O with FILE STATUS</h3><p><code>OPEN</code> / <code>READ … AT END</code> / <code>WRITE</code> / <code>CLOSE</code>, and <code>FD … STATUS IS area</code> reporting <code>00</code>/<code>10</code>/<code>35</code>/<code>30</code> — Win32 APIs natively, <code>std::fs</code> on the VM.</p></div>
+      <div class="card"><div class="ico">📚</div><h3>COPY books</h3><p>Textual <code>.cpy</code> inclusion, nested up to depth 16, searched in the source dir and <code>copybooks/</code>.</p></div>
+      <div class="card"><div class="ico">🎯</div><h3>COBOL-faithful details</h3><p><code>MOVE</code> with type coercion both ways, <code>GIVING</code> arithmetic forms, <code>SET … UP/DOWN BY</code>, <code>USAGE INDEX</code>, <code>REDEFINES</code> overlays.</p></div>
+      <div class="card"><div class="ico">🧹</div><h3>Built-in optimizer</h3><p>Constant folding with jump/call target remapping (division by zero never folded), plus BFS dead-code elimination.</p></div>
+      <div class="card"><div class="ico">📦</div><h3>Standalone executables</h3><p>~100 ms compile + link via <code>rust-lld</code> and a self-contained kernel32 import library. The <code>.exe</code> needs nothing installed — no VC++ redist, no MinGW.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="demo">
+  <div class="wrap">
+    <div class="kicker">// demo</div>
+    <h2>COBOL in, output out</h2>
+    <p class="lead">A trimmed payroll program — exact decimals, <code>IF/ELSE</code>, a counted <code>PERFORM</code> loop — and the program it produces.</p>
+    <div class="demo-grid">
+      <div class="code">
+        <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="term-title">payroll.cbl</span></div>
+<pre>       <span class="kw">IDENTIFICATION DIVISION.</span>
+       <span class="kw">PROGRAM-ID.</span> <span class="para">PAYROLL.</span>
+       <span class="kw">DATA DIVISION.</span>
+       <span class="kw">WORKING-STORAGE SECTION.</span>
+       <span class="num">01</span> WS-NAME   <span class="pic">PIC</span> X(12) <span class="kw">VALUE</span> <span class="str">"ADA LOVELACE".</span>
+       <span class="num">01</span> WS-HOURS  <span class="pic">PIC</span> 9(3)V99 <span class="kw">VALUE</span> <span class="num">37.50.</span>
+       <span class="num">01</span> WS-RATE   <span class="pic">PIC</span> 9(3)V99 <span class="kw">VALUE</span> <span class="num">25.00.</span>
+       <span class="num">01</span> WS-GROSS  <span class="pic">PIC</span> 9(5)V99 <span class="kw">VALUE</span> <span class="num">0.</span>
+       <span class="num">01</span> WS-COUNT  <span class="pic">PIC</span> 9(3) <span class="kw">VALUE</span> <span class="num">0.</span>
+
+       <span class="kw">PROCEDURE DIVISION.</span>
+       <span class="para">MAIN-LOGIC.</span>
+           <span class="kw">DISPLAY</span> <span class="str">"=== PAYROLL DEMO ==="</span>
+           <span class="kw">DISPLAY</span> <span class="str">"Employee: "</span> WS-NAME
+
+           <span class="kw">COMPUTE</span> WS-GROSS = WS-HOURS * WS-RATE
+           <span class="kw">DISPLAY</span> <span class="str">"GROSS PAY = "</span> WS-GROSS
+
+           <span class="kw">ADD</span> <span class="num">250.00</span> <span class="kw">TO</span> WS-GROSS
+           <span class="kw">SUBTRACT</span> <span class="num">500.00</span> <span class="kw">FROM</span> WS-GROSS
+
+           <span class="kw">IF</span> WS-GROSS &gt; <span class="num">1000</span>
+               <span class="kw">DISPLAY</span> <span class="str">"Status: TAXABLE"</span>
+           <span class="kw">ELSE</span>
+               <span class="kw">DISPLAY</span> <span class="str">"Status: BELOW THRESHOLD"</span>
+           <span class="kw">END-IF</span>
+
+           <span class="kw">PERFORM</span> <span class="num">5</span> <span class="kw">TIMES</span>
+               <span class="kw">ADD</span> <span class="num">1</span> <span class="kw">TO</span> WS-COUNT
+               <span class="kw">DISPLAY</span> <span class="str">"iteration "</span> WS-COUNT
+           <span class="kw">END-PERFORM</span>
+
+           <span class="kw">STOP RUN.</span></pre>
+      </div>
+      <div>
+        <div class="term" style="margin-bottom:18px">
+          <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="term-title">output — identical on VM and native exe</span></div>
+<pre><span class="ok">=== PAYROLL DEMO ===</span>
+Employee: ADA LOVELACE
+GROSS PAY = 00937.50
+Status: BELOW THRESHOLD
+iteration 001
+iteration 002
+iteration 003
+iteration 004
+iteration 005</pre>
+        </div>
+        <div class="code">
+          <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="term-title">cobolc payroll.cbl --asm — bytecode peek</span></div>
+<pre><span class="dim">0005</span>  <span class="fn">LOAD</span>   WS-HOURS
+<span class="dim">0006</span>  <span class="fn">LOAD</span>   WS-RATE
+<span class="dim">0007</span>  <span class="fn">MUL</span>
+<span class="dim">0008</span>  <span class="fn">STORE</span>  WS-GROSS
+<span class="dim">0009</span>  <span class="fn">DISPS</span>  <span class="str">"GROSS PAY = "</span>
+<span class="dim">0010</span>  <span class="fn">DISPV</span>  WS-GROSS
+<span class="dim">0011</span>  <span class="fn">LOAD</span>   WS-GROSS
+<span class="dim">0012</span>  <span class="fn">PUSH</span>   <span class="num">100000</span>   <span class="com">; 1000.00, scaled ×100</span>
+<span class="dim">0013</span>  <span class="fn">CMP</span>    Gt
+<span class="dim">0014</span>  <span class="fn">JMPT</span>   <span class="num">21</span>       <span class="com">; → ELSE branch</span></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="perf">
+  <div class="wrap">
+    <div class="kicker">// performance</div>
+    <h2>~14× faster natively</h2>
+    <p class="lead"><code>bench.cbl</code>: a 10,000,000-iteration loop of <code>ADD</code> + <code>COMPUTE</code>, measured on an x64 Windows machine.</p>
+    <div class="bars">
+      <div class="brow">
+        <div class="blabel"><b>bytecode VM</b> — compile + run</div>
+        <div class="track"><div class="fill redline" style="width:100%"></div></div>
+        <div class="bval">~350 ms</div>
+      </div>
+      <div class="brow">
+        <div class="blabel"><b>native</b> — compile + link + run</div>
+        <div class="track"><div class="fill cyanline" style="width:37%"></div></div>
+        <div class="bval">~130 ms</div>
+      </div>
+      <div class="brow">
+        <div class="blabel"><b>native exe</b> — run only</div>
+        <div class="track"><div class="fill" style="width:7.5%"></div></div>
+        <div class="bval">~25 ms</div>
+      </div>
+    </div>
+    <p class="note">Per iteration: <b>~35 ns</b> on the VM vs <b>~2.5 ns</b> native. The full <code>--native</code> pipeline — parse, Cranelift codegen, COFF emit, <code>rust-lld</code> link, execute — finishes in about the time the VM alone needs to interpret. Basic-block merging, constant folding, and dead-code elimination run before codegen on both backends.</p>
+  </div>
+</section>
+
+<section id="language">
+  <div class="wrap">
+    <div class="kicker">// language</div>
+    <h2>The supported subset</h2>
+    <p class="lead">Keywords and identifiers are case-insensitive. Parse errors carry source line numbers; runtime errors abort with a message and exit code 1. Full details in the <a href="https://github.com/iladin/cobolc-rs#supported-cobol-subset">README</a>.</p>
+    <div class="lang-grid">
+      <div class="lang">
+        <h3>Data division</h3>
+        <ul>
+          <li><code>PIC X(n)</code>, <code>PIC 9(n)</code>, <code>PIC 9(n)V99</code>, adjacent-char repetition <code>PIC XX</code></li>
+          <li><code>VALUE</code> clauses — literals or other variables</li>
+          <li><code>88</code>-level condition names (<code>THRU</code>, string values)</li>
+          <li><code>OCCURS</code> tables — nested dims, <code>DEPENDING ON</code></li>
+          <li><code>USAGE INDEX</code>, <code>REDEFINES</code> overlays</li>
+          <li><code>FD</code> records, <code>STATUS IS</code> areas, <code>COPY</code> books</li>
+        </ul>
+      </div>
+      <div class="lang">
+        <h3>Procedure division</h3>
+        <ul>
+          <li><code>IF / ELSE / END-IF</code> with compound conditions</li>
+          <li><code>EVALUATE … WHEN … ALSO … WHEN OTHER</code></li>
+          <li><code>PERFORM</code> para / <code>n TIMES</code> / <code>UNTIL</code></li>
+          <li><code>GO TO</code>, <code>GOBACK</code>, <code>STOP RUN</code>, <code>CONTINUE</code></li>
+          <li><code>MOVE</code> with coercion; <code>ADD</code>/<code>SUBTRACT</code> multi-operand + <code>GIVING</code> + <code>ROUNDED</code></li>
+          <li><code>COMPUTE</code> with parens, unary minus, intrinsics (<code>LENGTH INTEGER MAX MIN SUM MEAN NUMVAL</code>)</li>
+        </ul>
+      </div>
+      <div class="lang">
+        <h3>I/O &amp; misc</h3>
+        <ul>
+          <li><code>DISPLAY</code> — strings, variables, numbers, subscripts</li>
+          <li><code>STRING</code> / <code>UNSTRING</code> / <code>INSPECT</code> with <code>TALLYING</code></li>
+          <li><code>SET … TO / UP BY / DOWN BY</code></li>
+          <li><code>OPEN INPUT/OUTPUT</code>, <code>READ … AT END</code>, <code>WRITE</code>, <code>CLOSE</code></li>
+          <li>FILE STATUS: <code>00</code> ok · <code>10</code> end-of-file · <code>35</code> not found · <code>30</code> I/O error</li>
+          <li>Standalone <code>.exe</code>: no runtime, no DLL search path</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="quickstart" class="quick">
+  <div class="wrap">
+    <div class="kicker">// quick start</div>
+    <h2>Build it in seconds</h2>
+    <p class="lead">Needs only a Rust toolchain (edition 2024) and Windows for the native backend. The VM backend runs anywhere Cranelift does.</p>
+    <div class="term">
+      <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="term-title">quickstart</span></div>
+<pre><span class="p">$</span> <span class="cmd">git clone https://github.com/iladin/cobolc-rs &amp;&amp; cd cobolc-rs</span>
+<span class="p">$</span> <span class="cmd">cargo build --release</span>
+
+<span class="cm"># run on the built-in bytecode VM</span>
+<span class="p">$</span> <span class="cmd">./target/release/cobolc demo.cbl</span>
+
+<span class="cm"># compile to a standalone x64 .exe — and run it</span>
+<span class="p">$</span> <span class="cmd">./target/release/cobolc demo.cbl --native</span>
+
+<span class="cm"># disassemble the bytecode</span>
+<span class="p">$</span> <span class="cmd">./target/release/cobolc demo.cbl --asm</span>
+
+<span class="cm"># regression suite: 37 programs × 2 backends, diffed vs saved references</span>
+<span class="p">$</span> <span class="cmd">bash scripts/run_tests.sh</span>
+<span class="ok">----
+pass=74 fail=0 new_references=0</span></pre>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <div class="mono">&gt; cobolc <span style="color:var(--muted)">— Rust + Cranelift, ~6.5k lines, one crate</span></div>
+    <div><a href="https://github.com/iladin/cobolc-rs">Source on GitHub</a> · <a href="https://github.com/iladin/cobolc-rs/blob/main/docs/index.html">this site lives in docs/</a> · <a href="https://github.com/iladin/cobolc-rs/blob/main/TODO.md">roadmap</a></div>
+  </div>
+</footer>
+
+</body>
+</html>
