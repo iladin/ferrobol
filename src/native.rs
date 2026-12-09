@@ -245,7 +245,7 @@ impl Nat {
             f.insert(fname.to_string(), self.module.declare_func_in_func(*fid2, &mut ctx.func));
         }
         let mut fbcx = FunctionBuilderContext::new();
-        let dump = std::env::var("COBOLC_DUMP").is_ok() && name == "cobol_main";
+        let dump = std::env::var("FERROBOL_DUMP").is_ok() && name == "cobol_main";
         {
             let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fbcx);
             let entry = fb.create_block();
