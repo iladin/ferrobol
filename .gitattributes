@@ -1,0 +1,6 @@
+# Force LF everywhere: the Windows CI runner checks out LF blobs
+# as CRLF (autocrlf), which makes every reference diff fail on
+# invisible . eol=lf overrides autocrlf on checkout.
+* text=auto eol=lf
+*.exe binary
+*.obj binary
