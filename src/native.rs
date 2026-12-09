@@ -1,4 +1,4 @@
-// native.rs — Cranelift native code backend for cobolc.
+// native.rs — Cranelift native code backend for ferrobol.
 //
 // Lowers the stack bytecode to x86-64 machine code via Cranelift, emits a
 // COFF object, links with rust-lld (GNU flavor) against the self-contained
@@ -883,7 +883,7 @@ impl Nat {
             .finish(settings::Flags::new(settings::builder()))
             .map_err(|e| format!("isa finish: {}", e))?;
         let mut module = ObjectModule::new(
-            ObjectBuilder::new(isa, "cobolc", default_libcall_names())
+            ObjectBuilder::new(isa, "ferrobol", default_libcall_names())
                 .map_err(|e| format!("object module: {}", e))?);
         let ptrty = module.target_config().pointer_type();
 

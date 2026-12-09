@@ -1,6 +1,6 @@
        IDENTIFICATION DIVISION.
        PROGRAM-ID. PAYROLL.
-       AUTHOR. cobolc demo.
+       AUTHOR. ferrobol demo.
       * Simple payroll-style demo: computes totals, loops, conditionals.
        DATA DIVISION.
        WORKING-STORAGE SECTION.

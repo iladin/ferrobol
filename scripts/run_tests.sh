@@ -4,7 +4,7 @@
 # Missing references are created from the current output.
 set -u
 cd "$(dirname "$0")/.."
-BIN=target/release/cobolc.exe
+BIN=target/release/ferrobol.exe
 if [ ! -f "$BIN" ]; then
   cargo build --release || exit 1
 fi

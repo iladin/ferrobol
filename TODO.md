@@ -1,8 +1,8 @@
-# cobolc — status & next ideas
+# Ferrobol — status & next ideas
 
 ## Status (green)
 - 36-program suite passes on both backends (stack VM + Cranelift native .exe), output identical; negative tests live in neg/ (must exit 1).
-- Dual backends: `cobolc prog.cbl` (VM), `cobolc prog.cbl --native` (standalone exe via rust-lld).
+- Dual backends: `ferrobol prog.cbl` (VM), `ferrobol prog.cbl --native` (standalone exe via rust-lld).
 - Constant folding with jump/call target remapping (bytecode.rs: fold_constants).
 - Intrinsics: LENGTH, INTEGER, MAX, MIN, SUM, MEAN, NUMVAL (numeric results scaled ×100).
 - Subscripted MOVE targets and sources (T(I) on both sides).

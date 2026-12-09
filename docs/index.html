@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>cobolc — a COBOL compiler written in Rust</title>
-<meta name="description" content="cobolc compiles a practical subset of COBOL to stack bytecode (built-in VM) or native x64 machine code via Cranelift — standalone Windows .exe in ~100 ms, no runtime, no MSVC, no MinGW.">
+<title>Ferrobol — a COBOL compiler written in Rust</title>
+<meta name="description" content="Ferrobol compiles a practical subset of COBOL to stack bytecode (built-in VM) or native x64 machine code via Cranelift — standalone Windows .exe in ~100 ms, no runtime, no MSVC, no MinGW.">
 <meta name="theme-color" content="#0a0e14">
-<meta property="og:title" content="cobolc — a COBOL compiler written in Rust">
+<meta property="og:title" content="Ferrobol — a COBOL compiler written in Rust">
 <meta property="og:description" content="Two backends, one frontend: stack bytecode VM + Cranelift native x64. Byte-identical output across 37 test programs.">
 <meta property="og:type" content="website">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d1420'/%3E%3Ctext x='6' y='23' font-family='monospace' font-size='17' font-weight='bold' fill='%233ddc84'%3E%26gt;_%3C/text%3E%3C/svg%3E">
@@ -162,14 +162,14 @@ footer .mono{font-family:var(--mono)}
 
 <nav>
   <div class="wrap">
-    <a class="logo" href="#top"><span class="ps1">&gt;</span> cobolc<span class="cur"></span></a>
+    <a class="logo" href="#top"><span class="ps1">&gt;</span> ferrobol<span class="cur"></span></a>
     <div class="links">
       <a href="#features">Features</a>
       <a href="#demo">Demo</a>
       <a href="#perf">Performance</a>
       <a href="#language">Language</a>
       <a href="#quickstart">Quick start</a>
-      <a class="gh-btn" href="https://github.com/iladin/cobolc-rs">GitHub ↗</a>
+      <a class="gh-btn" href="https://github.com/iladin/ferrobol">GitHub ↗</a>
     </div>
   </div>
 </nav>
@@ -188,12 +188,12 @@ footer .mono{font-family:var(--mono)}
       </div>
       <div class="cta">
         <a class="btn btn-primary" href="#quickstart">Get started</a>
-        <a class="btn btn-ghost" href="https://github.com/iladin/cobolc-rs">View source</a>
+        <a class="btn btn-ghost" href="https://github.com/iladin/ferrobol">View source</a>
       </div>
     </div>
     <div class="term">
-      <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="term-title">cobolc — demo.cbl --native</span></div>
-      <pre><span class="p">$</span> <span class="cmd">cobolc demo.cbl --native</span>
+      <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="term-title">ferrobol — demo.cbl --native</span></div>
+      <pre><span class="p">$</span> <span class="cmd">ferrobol demo.cbl --native</span>
 <span class="dim">compiled PAYROLL (10 data items, 1 paragraphs, 78 instructions)</span>
 <span class="ok">=== PAYROLL DEMO ===</span>
 Employee: ADA LOVELACE
@@ -241,7 +241,7 @@ iteration 005
           <div class="plabel">VM path</div>
           <div class="pipe" style="justify-content:flex-start;margin-top:4px">
             <div class="pnode">stack bytecode</div><div class="parr">→</div>
-            <div class="pnode">built-in VM<small>cobolc prog.cbl</small></div>
+            <div class="pnode">built-in VM<small>ferrobol prog.cbl</small></div>
           </div>
         </div>
         <div>
@@ -336,7 +336,7 @@ iteration 004
 iteration 005</pre>
         </div>
         <div class="code">
-          <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="term-title">cobolc payroll.cbl --asm — bytecode peek</span></div>
+          <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="term-title">ferrobol payroll.cbl --asm — bytecode peek</span></div>
 <pre><span class="dim">0005</span>  <span class="fn">LOAD</span>   WS-HOURS
 <span class="dim">0006</span>  <span class="fn">LOAD</span>   WS-RATE
 <span class="dim">0007</span>  <span class="fn">MUL</span>
@@ -383,7 +383,7 @@ iteration 005</pre>
   <div class="wrap">
     <div class="kicker">// language</div>
     <h2>The supported subset</h2>
-    <p class="lead">Keywords and identifiers are case-insensitive. Parse errors carry source line numbers; runtime errors abort with a message and exit code 1. Full details in the <a href="https://github.com/iladin/cobolc-rs#supported-cobol-subset">README</a>.</p>
+    <p class="lead">Keywords and identifiers are case-insensitive. Parse errors carry source line numbers; runtime errors abort with a message and exit code 1. Full details in the <a href="https://github.com/iladin/ferrobol#supported-cobol-subset">README</a>.</p>
     <div class="lang-grid">
       <div class="lang">
         <h3>Data division</h3>
@@ -429,17 +429,17 @@ iteration 005</pre>
     <p class="lead">Needs only a Rust toolchain (edition 2024) and Windows for the native backend. The VM backend runs anywhere Cranelift does.</p>
     <div class="term">
       <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="term-title">quickstart</span></div>
-<pre><span class="p">$</span> <span class="cmd">git clone https://github.com/iladin/cobolc-rs &amp;&amp; cd cobolc-rs</span>
+<pre><span class="p">$</span> <span class="cmd">git clone https://github.com/iladin/ferrobol &amp;&amp; cd ferrobol</span>
 <span class="p">$</span> <span class="cmd">cargo build --release</span>
 
 <span class="cm"># run on the built-in bytecode VM</span>
-<span class="p">$</span> <span class="cmd">./target/release/cobolc demo.cbl</span>
+<span class="p">$</span> <span class="cmd">./target/release/ferrobol demo.cbl</span>
 
 <span class="cm"># compile to a standalone x64 .exe — and run it</span>
-<span class="p">$</span> <span class="cmd">./target/release/cobolc demo.cbl --native</span>
+<span class="p">$</span> <span class="cmd">./target/release/ferrobol demo.cbl --native</span>
 
 <span class="cm"># disassemble the bytecode</span>
-<span class="p">$</span> <span class="cmd">./target/release/cobolc demo.cbl --asm</span>
+<span class="p">$</span> <span class="cmd">./target/release/ferrobol demo.cbl --asm</span>
 
 <span class="cm"># regression suite: 37 programs × 2 backends, diffed vs saved references</span>
 <span class="p">$</span> <span class="cmd">bash scripts/run_tests.sh</span>
@@ -451,8 +451,8 @@ pass=74 fail=0 new_references=0</span></pre>
 
 <footer>
   <div class="wrap">
-    <div class="mono">&gt; cobolc <span style="color:var(--muted)">— Rust + Cranelift, ~6.5k lines, one crate</span></div>
-    <div><a href="https://github.com/iladin/cobolc-rs">Source on GitHub</a> · <a href="https://github.com/iladin/cobolc-rs/blob/main/docs/index.html">this site lives in docs/</a> · <a href="https://github.com/iladin/cobolc-rs/blob/main/TODO.md">roadmap</a></div>
+    <div class="mono">&gt; ferrobol <span style="color:var(--muted)">— Rust + Cranelift, ~6.5k lines, one crate</span></div>
+    <div><a href="https://github.com/iladin/ferrobol">Source on GitHub</a> · <a href="https://github.com/iladin/ferrobol/blob/main/docs/index.html">this site lives in docs/</a> · <a href="https://github.com/iladin/ferrobol/blob/main/TODO.md">roadmap</a></div>
   </div>
 </footer>
 

@@ -1,6 +1,6 @@
-# cobolc — a COBOL compiler in Rust
+# Ferrobol — a COBOL compiler in Rust
 
-**🌐 Live site:** [iladin.github.io/cobolc-rs](https://iladin.github.io/cobolc-rs/)
+**🌐 Live site:** [iladin.github.io/ferrobol](https://iladin.github.io/ferrobol/)
 — features, demo output & benchmarks
 
 A single-crate, zero-dependency compiler for a practical subset of
@@ -9,16 +9,16 @@ COBOL. It has **two backends**:
 ```
 source (.cbl) -> lexer -> recursive-descent parser -> semantic pass
               -> codegen (stack bytecode)
-                  |-> built-in VM runtime            (cobolc prog.cbl)
-                  |-> Cranelift IR -> COFF -> .exe   (cobolc prog.cbl --native)
+                  |-> built-in VM runtime            (ferrobol prog.cbl)
+                  |-> Cranelift IR -> COFF -> .exe   (ferrobol prog.cbl --native)
 ```
 
 ## Usage
 
 ```
-cobolc prog.cbl             # compile to bytecode and run on the VM
-cobolc prog.cbl --asm       # compile and disassemble the bytecode
-cobolc prog.cbl --native    # compile to a native x64 .exe and run it
+ferrobol prog.cbl             # compile to bytecode and run on the VM
+ferrobol prog.cbl --asm       # compile and disassemble the bytecode
+ferrobol prog.cbl --native    # compile to a native x64 .exe and run it
 ```
 
 `--native` writes `<prog>.obj` and `<prog>.exe` next to the source and
@@ -30,7 +30,7 @@ is a standalone PE64 binary that needs no runtime of any kind.
 ## Build
 
 ```
-cargo build --release       # binary at target/release/cobolc
+cargo build --release       # binary at target/release/ferrobol
 ```
 
 ## Supported COBOL subset
@@ -141,7 +141,7 @@ folded so its runtime check is preserved.
 | native exe (run only) | ~25 ms | ~2.5 ns |
 
 The native backend is ~14x faster on the loop itself; the full
-compile + link + run pipeline takes ~130 ms end-to-end. `cobolc --native`
+compile + link + run pipeline takes ~130 ms end-to-end. `ferrobol --native`
 compiles and links a standalone PE executable in ~100 ms with no MSVC
 or MinGW installation — it uses `rust-lld` and a self-contained
 kernel32 import library from the Rust GNU toolchain.

@@ -1,0 +1,5 @@
+[toolchain]
+# The native backend links generated exes with rust-lld + the self-contained
+# kernel32 import library from the GNU toolchain, and the GNU toolchain links
+# without MSVC — so build with it everywhere.
+channel = "stable-x86_64-pc-windows-gnu"

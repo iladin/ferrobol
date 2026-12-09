@@ -1,7 +1,7 @@
-// cobolc — a compiler for a practical subset of COBOL, written in Rust.
+// ferrobol — a compiler for a practical subset of COBOL, written in Rust.
 //
-//   cobolc prog.cbl          compile and run (VM backend)
-//   cobolc prog.cbl --asm    compile and disassemble the bytecode
+//   ferrobol prog.cbl          compile and run (VM backend)
+//   ferrobol prog.cbl --asm    compile and disassemble the bytecode
 //
 // Modules: lexer -> parser (AST) -> bytecode (CG) -> vm | native (Cranelift).
 
@@ -125,7 +125,7 @@ fn main() {
         }
     }
     let Some(path) = src_path else {
-        eprintln!("usage: cobolc <file.cbl> [--asm] [--native] [--no-run]");
+        eprintln!("usage: ferrobol <file.cbl> [--asm] [--native] [--no-run]");
         std::process::exit(2);
     };
     let src = match std::fs::read_to_string(&path) {

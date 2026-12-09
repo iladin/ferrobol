@@ -1,5 +1,5 @@
 [package]
-name = "cobolc"
+name = "ferrobol"
 version = "0.1.0"
 edition = "2024"
 
