@@ -1,3 +1,0 @@
-compiled PAYROLL (10 data items, 1 paragraphs, 79 instructions)
-native: demo.obj -> demo.exe
-cannot run demo.exe: program not found

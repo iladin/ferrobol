@@ -1,8 +1,0 @@
-824:             let w = if subject.is_none() {
-825:                 // relational conditions joined by AND, or bare condition-name tests
-826:                 let mut pairs: Vec<(bool, Item, CmpOp, Item)> = Vec::new();
-827:                 let mut tests: Vec<(Item, bool)> = Vec::new();
-828:                 let mut is_test = false;
-829:                 loop {
-830:                     let mut not = false;
-831:                     if self.at_word("NOT") && !self.not_cmp_follows() {
