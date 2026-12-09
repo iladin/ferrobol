@@ -5,7 +5,14 @@ on: [push, pull_request, workflow_dispatch]
 jobs:
   test:
     runs-on: windows-latest
+    env:
+      # The runner's rustup chokes on the target tuple inside
+      # rust-toolchain.toml's channel; the env var takes precedence
+      # over the toolchain file and is the standard way to pin it.
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnu
     steps:
+      - name: Toolchain info
+        run: rustup --version; rustup show
       - uses: actions/checkout@v4
       - name: Cache cargo
         uses: actions/cache@v4
